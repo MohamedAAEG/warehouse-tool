@@ -5,12 +5,12 @@
 (function () {
   'use strict';
   var C = window.WTCore, X = window.WTXlsx, D = window.WTDB, CAM = window.WTCamera, SY = window.WTSync;
-  var APP_VERSION = '2.0.0';
+  var APP_VERSION = '2.1.0';
   var CONFIG_URL = C.str((window.WT_CONFIG || {}).apiUrl);
   var $app = document.getElementById('app');
   var S = { user: null, auth: null, apiUrl: '', lists: emptyLists(), deviceCode: '', stack: [], leave: null,
     installEvt: null, sticky: {}, pkg: null, video: null, swWaiting: null, push: null, pushResult: null };
-  function emptyLists() { return { stores: [], categories: [], suppliers: [], units: [], names: {}, myStore: '', review: true, gap: 250, batch: 8, at: 0 }; }
+  function emptyLists() { return { stores: [], categories: [], suppliers: [], units: [], kinds: [], groups: [], priceLists: [], drafts: [], names: {}, myStore: '', review: true, gap: 250, batch: 8, at: 0 }; }
 
   /* ===================== أدوات الواجهة ===================== */
 
@@ -201,6 +201,8 @@
       var L = emptyLists(), d = rec && rec.data;
       if (d) {
         L.stores = d.stores || []; L.categories = d.categories || []; L.suppliers = d.suppliers || []; L.units = d.units || [];
+        L.groups = d.unit_groups || []; L.priceLists = d.price_lists || []; L.drafts = d.purchase_drafts || [];
+        L.kinds = (d.uom_kinds && d.uom_kinds.length) ? d.uom_kinds : L.groups.map(function (g) { return g.base; });
         (d.item_names || []).forEach(function (n) { L.names[n] = 1; });
         L.myStore = d.my_store || ''; L.review = d.review !== false; L.gap = Number(d.gap_ms) >= 0 ? Number(d.gap_ms) : 250;
         L.batch = Number(d.batch_items) || 8; L.at = rec.at || 0;
@@ -490,6 +492,8 @@
       h('dt', { text: 'التصنيف' }), h('dd', { text: it.category || '—' }),
       h('dt', { text: 'سعر البيع' }), h('dd', { text: fmtNum(it.retail) || '—' }),
       h('dt', { text: 'سعر التكلفة' }), h('dd', { text: fmtNum(it.cost) || '—' }),
+      it.supplier ? h('dt', { text: 'المورد' }) : null, it.supplier ? h('dd', { text: it.supplier }) : null,
+      it.invoice ? h('dt', { text: 'فاتورة الشراء' }) : null, it.invoice ? h('dd', { cls: 'ltr', text: it.invoice + ' (مسودة في السيستم)' }) : null,
       h('dt', { text: 'الصور' }), h('dd', { text: String((it.photoIds || []).length) }),
       h('dt', { text: 'الحالة' }), h('dd', {}, syncBadge(it)),
       it.sync && it.sync.sku ? h('dt', { text: 'الكود في السيستم' }) : null, it.sync && it.sync.sku ? h('dd', { cls: 'ltr', text: it.sync.sku }) : null,
@@ -499,15 +503,24 @@
 
   /* ===================== إضافة / تعديل صنف ===================== */
 
-  var FIELDS = ['name', 'retail', 'cost', 'qty', 'supplierCode', 'category', 'supplier', 'wholesale', 'unit', 'units', 'defSale', 'defPurchase', 'qtyUnit', 'minQty', 'description', 'sellWholesale', 'gallery'];
+  var FIELDS = ['name', 'retail', 'cost', 'qty', 'supplierCode', 'category', 'supplier', 'wholesale', 'unit', 'units', 'defSale', 'defPurchase', 'qtyUnit', 'minQty', 'description', 'sellWholesale', 'gallery', 'invoice'];
 
   // لقطة من حالة الصنف عشان نعرف اتغير ولا لأ (حقول، ألوان، ترتيب الصور، المحذوف)
-  function snapItem(f, variants, photoIds, removed) {
+  function snapItem(f, variants, photoIds, removed, extra, prices) {
     return JSON.stringify({
+      u: (extra || []).map(function (x) { return [x.kind || '', String(x.factor === undefined ? '' : x.factor)]; }),
+      pr: Object.keys(prices || {}).sort().filter(function (k) { return String(prices[k]).trim(); }).map(function (k) { return k + '=' + prices[k]; }),
       f: FIELDS.map(function (k) { var v = f[k]; return v === undefined || v === null ? '' : String(v); }),
       v: (variants || []).map(function (x) { return [x.name || '', x.color || '', String(x.qty === undefined ? '' : x.qty), x.supplierCode || '']; }),
       p: photoIds || [], r: removed || []
     });
+  }
+
+  /** الوحدة الأساسية الافتراضية: وحدة المجموعة الافتراضية في السيستم، أو «قطعة». */
+  function defaultKind() {
+    var g = S.lists.groups.filter(function (x) { return x.is_default; })[0], k = S.lists.kinds;
+    if (g && (!k.length || k.indexOf(g.base) !== -1)) return g.base;
+    return k.indexOf('قطعة') !== -1 ? 'قطعة' : (k[0] || '');
   }
 
   SCREENS.item = function (p) {
@@ -517,20 +530,24 @@
       if (!count || count.status === 'done') throw new Error('الجردة دي منتهية. افتحها للتعديل الأول');
       if (itemId && !item) throw new Error('الصنف ده مش موجود');
       if (item && syncStatus(item) === 'APPROVED') throw new Error('الصنف ده اتضاف للسيستم خلاص. أي تعديل عليه يبقى من السيستم نفسه.');
-      var F = { id: itemId || C.uuid(), isNew: !itemId, f: {}, variants: [], photos: [], removed: [], draftKey: C.uuid(), restored: false };
+      var F = { id: itemId || C.uuid(), isNew: !itemId, f: {}, variants: [], extra: [], prices: {}, manual: {}, photos: [], removed: [], draftKey: C.uuid(), restored: false };
       if (item) {
         FIELDS.forEach(function (k) { F.f[k] = item[k] === undefined ? '' : item[k]; });
         F.variants = (item.variants || []).map(function (v) { return { vid: v.vid, name: v.name, color: v.color, qty: v.qty, supplierCode: v.supplierCode, barcode: v.barcode }; });
+        F.extra = (item.extra || []).map(function (u) { return { kind: u.kind, factor: u.factor }; });
+        F.prices = Object.assign({}, item.prices || {}); F.manual = Object.assign({}, item.manual || {});
       } else {
         FIELDS.forEach(function (k) { F.f[k] = ''; });
         var st = S.sticky[countId] || {};
-        F.f.category = st.category || ''; F.f.supplier = st.supplier || '';
+        F.f.category = st.category || ''; F.f.supplier = st.supplier || ''; F.f.invoice = st.invoice || '';
+        F.f.unit = st.unit || defaultKind();
       }
       var use = draft && (draft.itemId || '') === itemId ? draft : null;
       var photoIds = item ? (item.photoIds || []).slice() : [];
-      F.base = snapItem(F.f, F.variants, photoIds, []);
+      F.base = snapItem(F.f, F.variants, photoIds, [], F.extra, F.prices);
       if (use) {
         F.f = Object.assign(F.f, use.f || {}); F.variants = use.variants || F.variants; F.draftKey = use.draftKey; F.removed = use.removed || [];
+        F.extra = use.extra || F.extra; F.prices = use.prices || F.prices; F.manual = use.manual || F.manual;
         photoIds = use.photoIds || photoIds; F.restored = true;
       } else if (draft && (draft.itemId || '') !== itemId) {
         // مسودة لصنف تاني: نسيبها، هتظهر في شاشة الجردة
@@ -547,11 +564,11 @@
     var saveDraft = function () {
       clearTimeout(dTimer);
       dTimer = setTimeout(function () {
-        D.kvSet('draft:' + count.id, { itemId: F.isNew ? '' : F.id, draftKey: F.draftKey, f: F.f, variants: F.variants,
+        D.kvSet('draft:' + count.id, { itemId: F.isNew ? '' : F.id, draftKey: F.draftKey, f: F.f, variants: F.variants, extra: F.extra, prices: F.prices, manual: F.manual,
           photoIds: F.photos.map(function (x) { return x.id; }), removed: F.removed, at: Date.now() });
       }, 300);
     };
-    var dirty = function () { return F.restored || snapItem(F.f, F.variants, F.photos.map(function (x) { return x.id; }), F.removed) !== F.base; };
+    var dirty = function () { return F.restored || snapItem(F.f, F.variants, F.photos.map(function (x) { return x.id; }), F.removed, F.extra, F.prices) !== F.base; };
     var set = function (k) { return function (v) { F.f[k] = v; saveDraft(); }; };
 
     /* ----- الكاميرا والصور ----- */
@@ -626,25 +643,168 @@
       });
     };
 
-    /* ----- الحقول الأساسية ----- */
+    /* ----- الحقول الأساسية (بالترتيب: الأهم فوق) ----- */
     var hasV = function () { return F.variants.length > 0; };
+    var req = function (k) { return C.isReq(k); };
+    var refs = {}; // خانات جدول الأسعار: "قايمة|وحدة" → input
+    var units = function () { return C.itemUnits({ unit: F.f.unit, extra: F.extra }); };
+    var unitNames = function () { return units().map(function (u) { return u.name; }); };
+    var retailL = S.lists.priceLists.filter(function (l) { return l.kind === 'RETAIL'; })[0];
+    var wholeL = S.lists.priceLists.filter(function (l) { return l.kind === 'WHOLESALE'; })[0];
+    // سعر القطاعي والجملة فوق = خانة الوحدة الأساسية في قايمتهم
+    var linkOf = function (listName, u) {
+      if (!u || !u.base) return '';
+      if (retailL && listName === retailL.name) return 'retail';
+      if (wholeL && listName === wholeL.name) return 'wholesale';
+      return '';
+    };
+    var cellVal = function (listName, u) { var l = linkOf(listName, u); return l ? F.f[l] : F.prices[listName + '|' + u.name]; };
+    var setCell = function (listName, u, v, fromUser) {
+      var key = listName + '|' + u.name, l = linkOf(listName, u);
+      if (l) F.f[l] = v; else if (String(v).trim()) F.prices[key] = v; else delete F.prices[key];
+      if (fromUser) { if (String(v).trim()) F.manual[key] = 1; else delete F.manual[key]; }
+      if (refs[key] && refs[key] !== document.activeElement) refs[key].value = v === undefined || v === null ? '' : String(v);
+      if (l === 'retail' && topRetail !== document.activeElement) topRetail.value = v || '';
+      if (l === 'wholesale' && topWhole !== document.activeElement) topWhole.value = v || '';
+    };
+    var r2 = function (n) { return String(Math.round(n * 100) / 100); };
+    // التوزيع: سعر وحدة ← سعر الوحدة الأساسية ← باقي الوحدات بالنسبة (اللي اتعدل باليد مايتغيرش)
+    var spread = function (listName, from) {
+      var v = C.num(cellVal(listName, from));
+      units().forEach(function (u) {
+        if (u.name === from.name || F.manual[listName + '|' + u.name]) return;
+        setCell(listName, u, v > 0 ? r2(v / from.factor * u.factor) : '', false);
+      });
+    };
+    var respread = function () { // بعد إضافة/تعديل وحدة: نملا من الأساسية أو من أول سعر متكتب
+      S.lists.priceLists.forEach(function (l) {
+        var us = units(), src = us.filter(function (u) { return C.num(cellVal(l.name, u)) > 0 && (u.base || F.manual[l.name + '|' + u.name]); })[0];
+        if (src) spread(l.name, src);
+      });
+    };
+    var onTop = function (k) { return function (v) {
+      F.f[k] = v; var L = k === 'retail' ? retailL : wholeL, b = units()[0];
+      if (L && b) { F.manual[L.name + '|' + b.name] = 1; setCell(L.name, b, v, false); spread(L.name, b); }
+      saveDraft();
+    }; };
+    var topRetail = input(F.f.retail, { mode: 'decimal', onInput: onTop('retail'), dir: 'ltr' });
+    var topWhole = input(F.f.wholesale, { mode: 'decimal', onInput: onTop('wholesale'), dir: 'ltr' });
+
+    var unitSel = function (val, cb, empty) { return select(unitNames(), val, cb, empty); };
     var qtyIn = input(F.f.qty, { mode: 'decimal', onInput: set('qty'), dir: 'ltr' });
-    var qtyField = field('الكمية', qtyIn, { hint: hasV() ? 'الكمية بتتكتب لكل لون/مقاس تحت.' : 'الرصيد الموجود في المخزن ده.' });
+    var qtyField = field('الكمية', qtyIn, { req: req('qty'), hint: hasV() ? 'الكمية بتتكتب لكل لون/مقاس تحت.' : 'الموجود في المخزن ده.' });
+    var qtyUnitBox = h('div');
+    var drawQtyUnit = function () {
+      clear(qtyUnitBox);
+      if (F.f.qtyUnit && unitNames().indexOf(F.f.qtyUnit) === -1) F.f.qtyUnit = '';
+      qtyUnitBox.appendChild(field('الكمية بـ', unitSel(F.f.qtyUnit || (units()[0] || {}).name || '', function (v) { F.f.qtyUnit = v === (units()[0] || {}).name ? '' : v; saveDraft(); })));
+    };
+    var invDl = h('datalist', { id: 'inv-' + F.id }, S.lists.drafts.map(function (d) { return h('option', { value: d.no, label: d.supplier + ' · ' + d.lines + ' سطر' }); }));
+    var invIn = input(F.f.invoice, { ph: 'اختياري', max: 40, dir: 'auto', onInput: function (v) {
+      F.f.invoice = v;
+      var d = S.lists.drafts.filter(function (x) { return C.nameKey(x.no) === C.nameKey(v); })[0];
+      if (d && !F.f.supplier) { F.f.supplier = d.supplier; supSel.value = d.supplier; }
+      saveDraft();
+    } });
+    invIn.setAttribute('list', 'inv-' + F.id);
+    var supSel = select(S.lists.suppliers, F.f.supplier, set('supplier'), '— من غير مورد —');
+    var yesNo = function (k, after) {
+      var box = h('div', { cls: 'seg', role: 'group' });
+      [[C.YES, 'نعم'], [C.NO, 'لا']].forEach(function (o) {
+        var b = h('button', { type: 'button', cls: F.f[k] === o[0] ? 'on' : '', text: o[1], onclick: function () {
+          F.f[k] = F.f[k] === o[0] ? '' : o[0];
+          [].forEach.call(box.children, function (x) { x.classList.remove('on'); }); if (F.f[k]) b.classList.add('on');
+          saveDraft(); if (after) after();
+        } });
+        box.appendChild(b);
+      });
+      return box;
+    };
+    var wholeBox = h('div');
+    var drawWhole = function () { wholeBox.style.display = F.f.sellWholesale === C.YES ? '' : 'none'; };
+    wholeBox.appendChild(field('سعر الجملة', topWhole, { req: true, hint: 'بالوحدة الأساسية. باقي الوحدات بتتحسب في «الوحدات والأسعار».' }));
+    var baseSel = select(S.lists.kinds, F.f.unit, function (v) { F.f.unit = v; afterUnits(); }, '— اختار —');
     var main = h('div', { cls: 'card' }, [
       field('اسم الصنف', input(F.f.name, { onInput: set('name'), max: C.LIMITS.nameMax, enter: 'next' }), { req: true }),
       h('div', { cls: 'grid2', style: 'margin-top:12px' }, [
-        field('سعر البيع', input(F.f.retail, { mode: 'decimal', onInput: set('retail'), dir: 'ltr' }), { req: true }),
-        field('سعر التكلفة', input(F.f.cost, { mode: 'decimal', onInput: set('cost'), dir: 'ltr' })),
-        qtyField,
-        field('كود الصنف عند المورد', input(F.f.supplierCode, { onInput: set('supplierCode'), max: C.LIMITS.supCodeMax, dir: 'ltr' }))
+        field('التصنيف', select(S.lists.categories, F.f.category, set('category'), '— اختار —'), { req: req('category') }),
+        field('الوحدة الأساسية', baseSel, { req: req('unit') }),
+        field('سعر البيع (قطاعي)', topRetail, { req: req('retail') }),
+        field('سعر التكلفة', input(F.f.cost, { mode: 'decimal', onInput: set('cost'), dir: 'ltr' }), { req: req('cost') }),
+        qtyField, qtyUnitBox,
+        field('فاتورة المشتريات', h('div', {}, [invIn, invDl]), { hint: 'رقم فاتورة المورد. الأصناف اللي بنفس الرقم بتتجمع على مسودة فاتورة واحدة في السيستم.' }),
+        field('المورد', supSel)
       ]),
-      field('التصنيف', select(S.lists.categories, F.f.category, set('category'), '— اختار التصنيف —'), { req: true })
+      h('div', { cls: 'grid2', style: 'margin-top:12px' }, [field('يباع بالجملة', yesNo('sellWholesale', drawWhole)), field('يظهر في المعرض', yesNo('gallery'))]),
+      wholeBox
     ]);
+    drawWhole();
     var syncQty = function () {
       qtyIn.disabled = hasV();
       if (hasV()) { qtyIn.value = ''; F.f.qty = ''; }
-      qtyField.querySelector('small').textContent = hasV() ? 'الكمية بتتكتب لكل لون/مقاس تحت.' : 'الرصيد الموجود في المخزن ده.';
+      qtyField.querySelector('small').textContent = hasV() ? 'الكمية بتتكتب لكل لون/مقاس تحت.' : 'الموجود في المخزن ده.';
     };
+
+    /* ----- الوحدات والأسعار ----- */
+    var unitBox = h('div'), defBox = h('div', { cls: 'grid2', style: 'margin-top:12px' }), priceBox = h('div', { cls: 'ptable-wrap' });
+    var drawUnits = function () {
+      clear(unitBox);
+      var b = F.f.unit || 'قطعة';
+      F.extra.forEach(function (u, i) {
+        var nm = h('div', { cls: 'muted small', text: C.num(u.factor) >= 2 && u.kind ? '= ' + C.unitName(u.kind, u.factor, b) : '' });
+        unitBox.appendChild(h('div', { cls: 'variant' }, [
+          h('div', { cls: 'head' }, [h('span', { text: 'وحدة إضافية ' + (i + 1) }), h('button', { cls: 'linkbtn', type: 'button', text: 'حذف', onclick: function () {
+            var old = C.unitName(u.kind, u.factor, b);
+            Object.keys(F.prices).concat(Object.keys(F.manual)).forEach(function (k) { if (k.slice(k.indexOf('|') + 1) === old) { delete F.prices[k]; delete F.manual[k]; } });
+            F.extra.splice(i, 1); afterUnits();
+          } })]),
+          h('div', { cls: 'grid2' }, [
+            field('الوحدة', select(S.lists.kinds.filter(function (k) { return k !== F.f.unit; }), u.kind, function (v) { u.kind = v; afterUnits(); }, '— اختار —')),
+            field('فيها كام ' + b, input(u.factor, { mode: 'numeric', dir: 'ltr', ph: '24', onInput: function (v) { u.factor = v; nm.textContent = C.num(v) >= 2 && u.kind ? '= ' + C.unitName(u.kind, v, b) : ''; afterUnits(true); } }))
+          ]), nm
+        ]));
+      });
+      unitBox.appendChild(h('div', { style: 'margin-top:10px' }, btn('إضافة وحدة (كرتونة، دستة…)', function () {
+        if (F.extra.length >= 8) return toast('أقصى 8 وحدات');
+        F.extra.push({ kind: '', factor: '' }); afterUnits();
+      }, 'ghost small', 'plus')));
+    };
+    var drawDefaults = function () {
+      clear(defBox);
+      ['defSale', 'defPurchase'].forEach(function (k) { if (F.f[k] && unitNames().indexOf(F.f[k]) === -1) F.f[k] = ''; });
+      if (units().length < 2) return;
+      defBox.appendChild(field('وحدة البيع الافتراضية', unitSel(F.f.defSale, set('defSale'), '— الأساسية —')));
+      defBox.appendChild(field('وحدة الشراء الافتراضية', unitSel(F.f.defPurchase, set('defPurchase'), '— الأساسية —')));
+    };
+    var drawPrices = function () {
+      clear(priceBox); refs = {};
+      var us = units(), lists = S.lists.priceLists;
+      if (!lists.length || !us.length) { priceBox.appendChild(h('div', { cls: 'muted small', text: 'حدّث القوايم من الإعدادات علشان قوايم الأسعار تظهر هنا.' })); return; }
+      var head = h('tr', {}, [h('th', { text: '' })].concat(us.map(function (u) { return h('th', { text: u.name }); })));
+      var rows = lists.map(function (l) {
+        return h('tr', {}, [h('th', { text: l.name + (l.kind === 'RETAIL' ? ' (قطاعي)' : l.kind === 'WHOLESALE' ? ' (جملة)' : '') })].concat(us.map(function (u) {
+          var key = l.name + '|' + u.name, cur = cellVal(l.name, u);
+          var el = input(cur, { mode: 'decimal', dir: 'ltr', onInput: function (v) { setCell(l.name, u, v, true); spread(l.name, u); el.classList.add('manual'); saveDraft(); } });
+          if (F.manual[key]) el.classList.add('manual');
+          refs[key] = el;
+          return h('td', {}, el);
+        })));
+      });
+      priceBox.appendChild(h('table', { cls: 'ptable' }, [h('thead', {}, head), h('tbody', {}, rows)]));
+      priceBox.appendChild(h('div', { cls: 'muted small', style: 'margin-top:6px', text: 'اكتب سعر أي وحدة والباقي بيتحسب بالنسبة (كرتونة 24 بـ 24 = القطعة بـ 1). أي سعر تقدر تعدله بإيدك.' }));
+    };
+    var afterUnits = function (soft) {
+      if (!soft) drawUnits();
+      respread(); drawDefaults(); drawQtyUnit(); drawPrices(); saveDraft();
+    };
+    var unitsCard = h('details', { cls: 'more', open: !!(F.extra.length || Object.keys(F.prices).length) || null }, [
+      h('summary', { text: 'الوحدات والأسعار' }),
+      h('div', { cls: 'body' }, [
+        h('div', { cls: 'muted small', text: 'الوحدة الإضافية = اسم من «أسماء الوحدات» في السيستم + فيها كام وحدة أساسية. لو المقاس ده مش موجود السيستم بيعمله لوحده لما المدير يعتمد. الباركود بيتعمل لكل وحدة من السيستم.' }),
+        unitBox, defBox, h('h3', { text: 'الأسعار', style: 'margin-top:14px' }), priceBox
+      ])
+    ]);
+    drawUnits(); drawDefaults(); drawQtyUnit(); drawPrices();
 
     /* ----- بيانات إضافية ----- */
     var seg = function (k) {
@@ -682,27 +842,17 @@
       }, 'ghost small', 'plus')));
     };
     drawVariants();
-    var more = h('details', { cls: 'more', open: !!(F.f.supplier && F.f.supplierCode === '') || hasV() || null }, [
+    var more = h('details', { cls: 'more', open: hasV() || !!F.f.supplierCode || null }, [
       h('summary', { text: 'بيانات إضافية' }),
       h('div', { cls: 'body' }, [
-        field('المورد', select(S.lists.suppliers, F.f.supplier, set('supplier'), '— من غير مورد —'), { hint: 'السيستم بيسجّل المورد وكود الصنف عنده مع بعض: لو كتبت واحد لازم التاني.' }),
-        h('div', { cls: 'grid2', style: 'margin-top:12px' }, [
-          field('سعر الجملة', input(F.f.wholesale, { mode: 'decimal', dir: 'ltr', onInput: set('wholesale') })),
-          field('حد الطلب', input(F.f.minQty, { mode: 'decimal', dir: 'ltr', onInput: set('minQty') })),
-          field('الوحدة الأساسية', input(F.f.unit, { ph: 'قطعة', onInput: set('unit') })),
-          field('وحدة الرصيد', input(F.f.qtyUnit, { ph: 'فاضي = الأساسية', onInput: set('qtyUnit') }))
-        ]),
-        field('وحدات إضافية', input(F.f.units, { ph: 'كرتونة، دستة', onInput: set('units') }), { hint: 'أسماء الوحدات زي ما هي في السيستم وبينهم فاصلة. عدد القطع في كل وحدة بيتاخد من إعدادات الوحدات في السيستم.' }),
-        h('div', { cls: 'grid2', style: 'margin-top:12px' }, [
-          field('وحدة البيع الافتراضية', input(F.f.defSale, { onInput: set('defSale') })),
-          field('وحدة الشراء الافتراضية', input(F.f.defPurchase, { onInput: set('defPurchase') }))
+        h('div', { cls: 'grid2' }, [
+          field('كود الصنف عند المورد', input(F.f.supplierCode, { onInput: set('supplierCode'), max: C.LIMITS.supCodeMax, dir: 'ltr' }), { hint: 'بيتسجل مع المورد اللي فوق.' }),
+          field('حد الطلب', input(F.f.minQty, { mode: 'decimal', dir: 'ltr', onInput: set('minQty') }))
         ]),
         field('الوصف', (function () { var t = h('textarea', { rows: 3 }); t.value = F.f.description || ''; t.addEventListener('input', function () { F.f.description = t.value; saveDraft(); }); return t; })()),
-        field('يباع بالجملة', seg('sellWholesale')),
-        field('يظهر في المعرض', seg('gallery')),
         h('hr', { cls: 'sep' }),
         h('h3', { text: 'ألوان أو مقاسات' }),
-        h('div', { cls: 'muted small', text: 'لو الصنف ليه ألوان أو مقاسات، ضيف كل واحد هنا بكميته. الأداة بتعمل باركود لكل واحد. صور الصنف بتتربط بالصنف كله.' }),
+        h('div', { cls: 'muted small', text: 'لو الصنف ليه ألوان أو مقاسات، ضيف كل واحد هنا بكميته. صور الصنف بتتربط بالصنف كله.' }),
         varBox
       ])
     ]);
@@ -716,7 +866,14 @@
       FIELDS.forEach(function (k) { it[k] = typeof F.f[k] === 'string' ? F.f[k].trim() : F.f[k]; });
       it.variants = F.variants.map(function (v) { return { vid: v.vid || C.uuid(), name: C.str(v.name), color: C.str(v.color), qty: C.str(v.qty), supplierCode: C.str(v.supplierCode), barcode: v.barcode || '' }; });
       it.photoIds = F.photos.map(function (x) { return x.id; });
-      var errs = C.validateItem(it, { categories: S.lists.categories, suppliers: S.lists.suppliers, photoSizes: F.photos.map(function (x) { return x.size; }) });
+      it.extra = F.extra.filter(function (u) { return C.str(u.kind) || C.str(u.factor); }).map(function (u) { return { kind: C.str(u.kind), factor: C.num(u.factor) }; });
+      it.units = C.itemUnits(it).filter(function (u) { return !u.base; }).map(function (u) { return u.name; }).join(', ');
+      var okU = {}; C.itemUnits(it).forEach(function (u) { okU[u.name] = 1; });
+      it.prices = {}; it.manual = {};
+      Object.keys(F.prices).forEach(function (k) { if (okU[k.slice(k.indexOf('|') + 1)] && C.str(F.prices[k])) it.prices[k] = C.str(F.prices[k]); });
+      Object.keys(F.manual).forEach(function (k) { if (it.prices[k] !== undefined) it.manual[k] = 1; });
+      if (it.sellWholesale !== C.YES) it.wholesale = it.wholesale && wholeL ? it.wholesale : '';
+      var errs = C.validateItem(it, { categories: S.lists.categories, suppliers: S.lists.suppliers, kinds: S.lists.kinds, photoSizes: F.photos.map(function (x) { return x.size; }) });
       var nk = C.nameKey(it.name), dup = others.filter(function (o) { return C.nameKey(o.name) === nk; })[0];
       if (nk && dup) errs.push('فيه صنف تاني بنفس الاسم في الجردة دي. لو ده لون أو مقاس منه، افتح الصنف التاني وضيفه في «ألوان أو مقاسات».');
       if (nk && S.lists.names[nk]) errs.push('فيه صنف بنفس الاسم في السيستم. الأداة للأصناف الجديدة بس: غيّر الاسم لو ده صنف تاني.');
@@ -753,7 +910,7 @@
         clearTimeout(dTimer);
         return D.kvDel('draft:' + count.id);
       }).then(function () {
-        S.sticky[count.id] = { category: it.category, supplier: it.supplier };
+        S.sticky[count.id] = { category: it.category, supplier: it.supplier, invoice: it.invoice, unit: it.unit };
         toast('اتحفظ «' + it.name + '»');
         if (again) go('item', { countId: count.id }, true); else back();
       }).catch(function (e) { saving = false; errBox.appendChild(alertBox('err', errMsg(e))); });
@@ -787,7 +944,7 @@
       document.removeEventListener('visibilitychange', onVis);
       if (next !== 'item') CAM.stop();
       F.photos.forEach(function (x) { URL.revokeObjectURL(x.url); });
-      if (!F.cancelled && !saving && dirty()) { clearTimeout(dTimer); D.kvSet('draft:' + count.id, { itemId: F.isNew ? '' : F.id, draftKey: F.draftKey, f: F.f, variants: F.variants, photoIds: F.photos.map(function (x) { return x.id; }), removed: F.removed, at: Date.now() }); }
+      if (!F.cancelled && !saving && dirty()) { clearTimeout(dTimer); D.kvSet('draft:' + count.id, { itemId: F.isNew ? '' : F.id, draftKey: F.draftKey, f: F.f, variants: F.variants, extra: F.extra, prices: F.prices, manual: F.manual, photoIds: F.photos.map(function (x) { return x.id; }), removed: F.removed, at: Date.now() }); }
     };
 
     $app.appendChild(bar(F.isNew ? 'صنف جديد' : 'تعديل صنف', count.storeName, { onBack: back, right: item ? [h('button', { type: 'button', 'aria-label': 'مسح الصنف', onclick: delItem }, icon('trash'))] : [] }));
@@ -797,7 +954,7 @@
       h('div', {}, [cam, thumbs, h('div', { cls: 'row', style: 'justify-content:space-between' }, [
         h('span', { cls: 'muted small', text: 'كل ضغطة على الزرار الأبيض = صورة. الأولى هي الرئيسية، واضغط على أي صورة لترتيبها أو حذفها.' }),
         h('button', { cls: 'linkbtn', type: 'button', text: 'إضافة من الصور', onclick: function () { fileIn.click(); } })]), fileIn]),
-      main, more,
+      main, unitsCard, more,
       item ? h('div', { cls: 'muted small ltr center', text: C.rowsOf(item).map(function (x) { return x.barcode; }).filter(Boolean).join('  ') }) : null
     ]));
     $app.appendChild(h('div', { cls: 'actions' }, [
@@ -983,7 +1140,7 @@
           var errs = C.validateItem(it, { categories: S.lists.categories, suppliers: S.lists.suppliers, photoSizes: (it.photoIds || []).map(function (id) { return byId[id] ? byId[id].size : 0; }) });
           if ((it.photoIds || []).some(function (id) { return !byId[id]; })) errs.push('صورة ناقصة');
           if (errs.length) { bad++; return; }
-          queue.push({ uuid: it.id, data: SY.itemData(it, x.count.storeName), photos: (it.photoIds || []).slice(), saved: ((it.sync && it.sync.saved) || []).slice(), bytes: sizes });
+          queue.push({ uuid: it.id, data: SY.itemData(it, x.count.storeName), purchase: SY.itemPurchase(it), photos: (it.photoIds || []).slice(), saved: ((it.sync && it.sync.saved) || []).slice(), bytes: sizes });
         });
         if (!queue.length) { S.pushResult = { msg: bad ? bad + ' صنف بياناتهم ناقصة. افتحهم وصلّحهم الأول.' : 'مفيش أصناف محتاجة رفع.', kind: bad ? 'err' : 'ok' }; render(); return; }
         S.push = { done: 0, total: queue.length, sent: 0, failed: 0, cancel: false, startedAt: Date.now(), bad: bad };

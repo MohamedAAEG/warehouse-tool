@@ -35,6 +35,33 @@
 
   var YES = 'نعم', NO = 'لا';
 
+  // الحقول الإجبارية في شاشة الصنف (مكان واحد: شيل أو ضيف هنا بس).
+  // name الاسم، category التصنيف، unit الوحدة الأساسية، retail سعر البيع، cost التكلفة، qty الكمية
+  var REQUIRED = { name: true, category: true, unit: true, retail: true, cost: true, qty: true };
+  function isReq(k) { return !!REQUIRED[k]; }
+
+  /** الوحدات الإضافية مكتوبة "كرتونة، دستة" → لستة أسماء. */
+  /** اسم الوحدة الإضافية زي ما السيستم بيسميها: «كرتونة 24 قطعة». */
+  function unitName(kind, factor, base) { return [str(kind), String(num(factor) || ''), str(base)].filter(Boolean).join(' '); }
+  /** وحدات الصنف: [{ name, factor }] (الأساسية الأول). */
+  function itemUnits(item) {
+    var b = str(item && item.unit), out = b ? [{ name: b, factor: 1, base: true }] : [];
+    ((item && item.extra) || []).forEach(function (u) { var f = num(u.factor); if (str(u.kind) && f >= 2) out.push({ name: unitName(u.kind, f, b), factor: f, kind: str(u.kind) }); });
+    return out;
+  }
+  function unitList(s) { return str(s).split(/[،,]+/).map(str).filter(Boolean); }
+
+  /** أسعار الصنف: { "قايمة|وحدة": سعر } → [{ list, unit, price }] (السعر الفاضي بيتشال). */
+  function itemPrices(item) {
+    var out = [], p = (item && item.prices) || {};
+    Object.keys(p).forEach(function (k) {
+      var n = num(p[k]); if (n === null || isNaN(n) || n <= 0) return;
+      var i = k.indexOf('|'); if (i < 0) return;
+      out.push({ list: k.slice(0, i), unit: k.slice(i + 1), price: round(n, 2) });
+    });
+    return out;
+  }
+
   /* ---------- أدوات ---------- */
 
   function str(v) { return v === undefined || v === null ? '' : String(v).trim(); }
@@ -107,11 +134,33 @@
     var name = str(item.name);
     if (!name) e.push('اسم الصنف مطلوب');
     else if (name.length > LIMITS.nameMax) e.push('اسم الصنف أطول من ' + LIMITS.nameMax + ' حرف');
-    if (!str(item.category)) e.push('اختار التصنيف');
+    if (!str(item.category)) { if (isReq('category')) e.push('اختار التصنيف'); }
     else if (opts.categories && opts.categories.length && !inList(opts.categories, item.category)) e.push('التصنيف «' + item.category + '» مش في قايمة التصنيفات');
 
     var retail = num(item.retail), cost = num(item.cost), wholesale = num(item.wholesale), minQty = num(item.minQty);
-    if (retail === null || retail === 0) e.push('سعر البيع مطلوب (أكبر من صفر)');
+    if (isReq('retail') && (retail === null || retail === 0)) e.push('سعر البيع مطلوب (أكبر من صفر)');
+    if (isReq('cost') && (cost === null || cost === 0)) e.push('سعر التكلفة مطلوب (أكبر من صفر)');
+    if (isReq('unit') && !str(item.unit)) e.push('اختار الوحدة الأساسية');
+    // الوحدات زي شاشة الصنف في السيستم: الأساسية اسم من «أسماء الوحدات»، والإضافية اسم + عدد
+    var kinds = opts.kinds && opts.kinds.length ? opts.kinds : null;
+    if (kinds && str(item.unit) && !inList(kinds, item.unit)) e.push('الوحدة الأساسية «' + item.unit + '» مش في أسماء الوحدات في السيستم. حدّث القوايم');
+    var seenU = {};
+    (item.extra || []).forEach(function (u, k) {
+      var label = 'الوحدة الإضافية رقم ' + (k + 1), f = num(u.factor);
+      if (!str(u.kind)) e.push(label + ': اختار اسم الوحدة');
+      else if (kinds && !inList(kinds, u.kind)) e.push(label + ': «' + u.kind + '» مش في أسماء الوحدات في السيستم');
+      if (!(f >= 2 && f <= 100000 && Math.floor(f) === f)) e.push(label + ': اكتب فيها كام ' + (str(item.unit) || 'قطعة') + ' (رقم صحيح من 2)');
+      var key = str(u.kind) + '|' + f;
+      if (seenU[key]) e.push('«' + unitName(u.kind, f, item.unit) + '» متكررة');
+      seenU[key] = 1;
+    });
+    if ((item.extra || []).length > 8) e.push('أقصى 8 وحدات إضافية للصنف');
+    Object.keys(item.prices || {}).forEach(function (k) {
+      var n = num(item.prices[k]);
+      if (n !== null && (isNaN(n) || n < 0)) e.push('سعر «' + k.replace('|', ' / ') + '»: رقم غير صحيح');
+    });
+    var inv = str(item.invoice);
+    if (inv.length > 40) e.push('رقم فاتورة المشتريات طويل (أقصى 40 حرف)');
     [['سعر البيع', retail], ['سعر التكلفة', cost], ['سعر الجملة', wholesale], ['حد الطلب', minQty]].forEach(function (p) {
       if (p[1] !== null && (isNaN(p[1]) || p[1] < 0)) e.push(p[0] + ': رقم غير صحيح');
     });
@@ -119,6 +168,10 @@
 
     var sup = str(item.supplier), code = str(item.supplierCode);
     if (opts.suppliers && opts.suppliers.length && sup && !inList(opts.suppliers, sup)) e.push('المورد «' + sup + '» مش في قايمة الموردين');
+    if (inv) {
+      if (!sup) e.push('اختار المورد مع رقم فاتورة المشتريات');
+      if (!(cost > 0)) e.push('سعر التكلفة مطلوب مع فاتورة المشتريات');
+    }
     if (code.length > LIMITS.supCodeMax) e.push('كود الصنف عند المورد طويل جدًا');
 
     if (hasVariants(item)) {
@@ -137,14 +190,17 @@
         if (str(v.supplierCode).length > LIMITS.supCodeMax) e.push(label + ': كود المورد طويل جدًا');
         if (str(v.supplierCode) && !sup) e.push(label + ': كود المورد محتاج اختيار المورد');
       });
-      if (sup && !code && !item.variants.some(function (v) { return str(v.supplierCode); })) e.push('مع المورد لازم كود الصنف عنده (السيستم بيسجّلهم مع بعض)');
+      if (sup && !inv && !code && !item.variants.some(function (v) { return str(v.supplierCode); })) e.push('المورد محتاج كود الصنف عنده أو رقم فاتورة مشتريات');
+      var tq = 0; item.variants.forEach(function (v) { var x = num(v.qty); if (x > 0) tq += x; });
+      if ((isReq('qty') || inv) && !(tq > 0)) e.push('اكتب الكمية لكل لون/مقاس');
     } else {
       var q0 = num(item.qty);
       if (q0 !== null && (isNaN(q0) || q0 < 0)) e.push('الكمية غير صحيحة');
-      if (str(item.qtyUnit) && !(q0 > 0)) e.push('«وحدة الرصيد» من غير كمية');
+      if (str(item.qtyUnit) && !(q0 > 0)) e.push('«وحدة الكمية» من غير كمية');
+      if ((isReq('qty') || inv) && !(q0 > 0)) e.push('الكمية مطلوبة (أكبر من صفر)');
     }
     if (code && !sup) e.push('اختار المورد مع كود الصنف عنده (السيستم بيسجّلهم مع بعض)');
-    if (sup && !code && !hasVariants(item)) e.push('مع المورد لازم كود الصنف عنده (السيستم بيسجّلهم مع بعض)');
+    if (sup && !inv && !code && !hasVariants(item)) e.push('المورد محتاج كود الصنف عنده أو رقم فاتورة مشتريات');
 
     var photos = item.photoIds || [];
     if (photos.length > LIMITS.photosMax) e.push('أقصى ' + LIMITS.photosMax + ' صورة للصنف');
@@ -289,7 +345,7 @@
   }
 
   var api = {
-    HEADERS: HEADERS, LIMITS: LIMITS, BARCODE_PREFIX: BARCODE_PREFIX, COUNTER_MAX: COUNTER_MAX, YES: YES, NO: NO,
+    HEADERS: HEADERS, LIMITS: LIMITS, REQUIRED: REQUIRED, isReq: isReq, unitList: unitList, unitName: unitName, itemUnits: itemUnits, itemPrices: itemPrices, BARCODE_PREFIX: BARCODE_PREFIX, COUNTER_MAX: COUNTER_MAX, YES: YES, NO: NO,
     str: str, nameKey: nameKey, num: num, digits: digits, pad: pad,
     ean13Check: ean13Check, isValidEan13: isValidEan13, validDeviceCode: validDeviceCode, makeBarcode: makeBarcode, systemAccepts: systemAccepts,
     hasVariants: hasVariants, rowsOf: rowsOf, photoBarcode: photoBarcode, validateItem: validateItem, validateBatch: validateBatch,

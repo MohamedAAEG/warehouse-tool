@@ -42,7 +42,16 @@
   function itemData(item, storeName) {
     var rows = C.itemRows(item, storeName);
     rows.forEach(function (r) { r[5] = ''; r[17] = ''; }); // الباركود والصور: السيستم بيعملهم
-    return { headers: C.HEADERS.slice(), rows: rows };
+    var d = { headers: C.HEADERS.slice(), rows: rows };
+    var pr = C.itemPrices(item); if (pr.length) d.prices = pr; // v2.1: سعر كل وحدة في كل قايمة
+    // v2.1: الوحدات بالاسم والعدد (زي شاشة الصنف في السيستم). الوحدة اللي مش موجودة السيستم بيعملها عند الاعتماد
+    if (C.str(item.unit)) d.unit_spec = { base: C.str(item.unit), extra: (item.extra || []).map(function (u) { return { kind: C.str(u.kind), factor: C.num(u.factor) }; }) };
+    return d;
+  }
+  /** v2.1: فاتورة المشتريات اللي الصنف جه عليها (الكمية بتتسجل على مسودة الفاتورة في السيستم). */
+  function itemPurchase(item) {
+    var no = C.str(item && item.invoice);
+    return no ? { invoice_no: no, supplier: C.str(item.supplier) } : null;
   }
 
   /** الأصناف اللي لسه محتاجة رفع. */
@@ -102,7 +111,7 @@
         return Promise.all((it.photos || []).map(function (pid) {
           if ((it.saved || []).indexOf(pid) !== -1) return { id: pid };
           return Promise.resolve(o.loadPhoto(it.uuid, pid)).then(function (d) { return d ? { id: pid, data_url: d } : { id: pid }; });
-        })).then(function (ph) { return { uuid: it.uuid, data: it.data, photos: ph }; });
+        })).then(function (ph) { var o = { uuid: it.uuid, data: it.data, photos: ph }; if (it.purchase) o.purchase = it.purchase; return o; });
       }));
     };
 
@@ -199,7 +208,7 @@
     return step();
   }
 
-  var api = { DEF: DEF, isUrl: isUrl, call: call, itemData: itemData, needsPush: needsPush, push: push, approve: approve };
+  var api = { DEF: DEF, isUrl: isUrl, call: call, itemData: itemData, itemPurchase: itemPurchase, needsPush: needsPush, push: push, approve: approve };
   root.WTSync = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof self !== 'undefined' ? self : this);

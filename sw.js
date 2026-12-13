@@ -1,6 +1,6 @@
 /* أداة الجرد — Service Worker: بيحفظ ملفات الأداة على الموبايل علشان تشتغل من غير نت.
  * لما تعدّل أي ملف في الأداة، غيّر رقم VERSION علشان الموبايلات تاخد النسخة الجديدة. */
-var VERSION = 'wt-2.0.0';
+var VERSION = 'wt-2.1.0';
 var FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/config.js', 'js/core.js', 'js/xlsx.js', 'js/db.js', 'js/sync.js', 'js/camera.js', 'js/app.js',

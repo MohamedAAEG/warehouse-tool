@@ -183,3 +183,12 @@ details.more > .body { padding: 0 14px 14px; }
 .li input[type=checkbox] { width: 22px; height: 22px; flex: none; accent-color: var(--ink); }
 .seg button { padding: 0 6px; font-size: 14px; }
 .card .lbl { margin-bottom: 8px; }
+
+/* v2.1: جدول الأسعار بالوحدات (بيتحسب بالنسبة، وأي خانة اتكتبت بإيدك بتفضل زي ما هي) */
+.ptable-wrap { overflow-x: auto; margin-top: 12px; }
+.ptable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ptable th, .ptable td { padding: 4px; text-align: start; vertical-align: middle; }
+.ptable thead th { font-weight: 600; color: var(--muted, #666); border-bottom: 1px solid var(--line, #ddd); }
+.ptable tbody th { font-weight: 500; white-space: nowrap; }
+.ptable input { width: 100%; min-width: 72px; }
+.ptable input.manual { border-color: var(--ink, #111); font-weight: 700; }
