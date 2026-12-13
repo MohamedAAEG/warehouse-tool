@@ -1,14 +1,16 @@
 /* أداة الجرد — الواجهة
- * الشاشات: أول تشغيل ← الدخول ← اختيار المخزن ← الجردة (لستة الأصناف) ← إضافة صنف بالكاميرا ← إنهاء الجرد (ملف واحد).
+ * الشاشات: أول تشغيل (رابط السيستم + كود الجهاز) ← الدخول بحساب السيستم ← اختيار المخزن ← الجردة ← إضافة صنف بالكاميرا
+ *          ← «رفع» للسيستم (يدوي) ← المدير يراجع ويعتمد. والملف المضغوط (Excel + صور) فاضل كحل احتياطي.
  */
 (function () {
   'use strict';
-  var C = window.WTCore, X = window.WTXlsx, D = window.WTDB, CAM = window.WTCamera;
-  var APP_VERSION = '1.0.0';
-  var SESSION_HOURS = 12;
+  var C = window.WTCore, X = window.WTXlsx, D = window.WTDB, CAM = window.WTCamera, SY = window.WTSync;
+  var APP_VERSION = '2.0.0';
+  var CONFIG_URL = C.str((window.WT_CONFIG || {}).apiUrl);
   var $app = document.getElementById('app');
-  var S = { user: null, admin: false, lists: { stores: [], categories: [], suppliers: [] }, deviceCode: '', stack: [], leave: null,
-    installEvt: null, sticky: {}, pkg: null, video: null, swWaiting: null };
+  var S = { user: null, auth: null, apiUrl: '', lists: emptyLists(), deviceCode: '', stack: [], leave: null,
+    installEvt: null, sticky: {}, pkg: null, video: null, swWaiting: null, push: null, pushResult: null };
+  function emptyLists() { return { stores: [], categories: [], suppliers: [], units: [], names: {}, myStore: '', review: true, gap: 250, batch: 8, at: 0 }; }
 
   /* ===================== أدوات الواجهة ===================== */
 
@@ -151,27 +153,83 @@
     } })]);
   }
 
-  /* ===================== كلمات المرور ===================== */
+  /* ===================== الاتصال بالسيستم ===================== */
 
-  function b64(buf) { var s = '', b = new Uint8Array(buf); for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s); }
-  function unb64(s) { var bin = atob(s), b = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i); return b; }
-  function newSalt() { var b = new Uint8Array(16); crypto.getRandomValues(b); return b64(b); }
-  function hashPw(pw, salt) {
-    if (!crypto.subtle) return Promise.reject(new Error('الأداة لازم تتفتح من رابط https (زي GitHub Pages)'));
-    return crypto.subtle.importKey('raw', new TextEncoder().encode(String(pw)), 'PBKDF2', false, ['deriveBits']).then(function (k) {
-      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(salt), iterations: 120000, hash: 'SHA-256' }, k, 256);
-    }).then(b64);
+  function isApprover() { return !!(S.auth && S.auth.profile && S.auth.profile.can_approve); }
+  function canSubmit() { return !!(S.auth && S.auth.profile && S.auth.profile.can_submit); }
+  /** طلب للسيستم بالتوكن. لو الدخول انتهى أو اتلغى: نرجع لشاشة الدخول والبيانات على الجهاز زي ما هي. */
+  function api(action, payload) {
+    return SY.call(S.apiUrl, action, S.auth && S.auth.token, payload).then(function (r) {
+      if (r.auth && action !== 'intakeLogin') authLost(r.error);
+      return r;
+    });
   }
-  function checkPw(pw, salt, hash) { return hashPw(pw, salt).then(function (x) { return x === hash; }); }
+  function authLost(msg) {
+    D.kvDel('auth'); S.auth = null; S.user = null;
+    toast(msg || 'سجّل الدخول تاني');
+    root('login');
+  }
+  function tokenValid(a) { return !!(a && a.token && a.expires_at && new Date(a.expires_at).getTime() > Date.now()); }
+  function refreshLists() {
+    return api('intakeLists', {}).then(function (r) {
+      if (!r.ok) return r;
+      var d = r.data;
+      return D.put('lists', { type: 'server', data: d, at: Date.now() }).then(function () {
+        if (d.profile && S.auth) { S.auth.profile = d.profile; S.user.name = d.profile.full_name; D.kvSet('auth', S.auth); }
+        return loadLists();
+      }).then(function () { return r; });
+    });
+  }
+  function blobToDataUrl(blob) {
+    return new Promise(function (res, rej) {
+      try { var fr = new FileReader(); fr.onload = function () { res(fr.result); }; fr.onerror = function () { rej(fr.error); }; fr.readAsDataURL(blob); }
+      catch (e) { // متصفحات قديمة أو بيئة الاختبار
+        blob.arrayBuffer().then(function (buf) {
+          var u = new Uint8Array(buf), s = '', i;
+          for (i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+          res('data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(s));
+        }, rej);
+      }
+    });
+  }
 
   /* ===================== البيانات ===================== */
 
+  /** القوائم من السيستم (متخزنة على الجهاز للشغل من غير نت). */
   function loadLists() {
-    return Promise.all(['stores', 'categories', 'suppliers'].map(function (t) { return D.get('lists', t); })).then(function (r) {
-      S.lists = { stores: (r[0] && r[0].names) || [], categories: (r[1] && r[1].names) || [], suppliers: (r[2] && r[2].names) || [] };
+    return D.get('lists', 'server').then(function (rec) {
+      var L = emptyLists(), d = rec && rec.data;
+      if (d) {
+        L.stores = d.stores || []; L.categories = d.categories || []; L.suppliers = d.suppliers || []; L.units = d.units || [];
+        (d.item_names || []).forEach(function (n) { L.names[n] = 1; });
+        L.myStore = d.my_store || ''; L.review = d.review !== false; L.gap = Number(d.gap_ms) >= 0 ? Number(d.gap_ms) : 250;
+        L.batch = Number(d.batch_items) || 8; L.at = rec.at || 0;
+      }
+      S.lists = L;
     });
   }
-  function users() { return D.all('users').then(function (l) { return l.sort(function (a, b) { return a.name.localeCompare(b.name, 'ar'); }); }); }
+  /** أصناف المستخدم ده على الجهاز (مع الجردة بتاعة كل صنف). */
+  function myItems() {
+    return Promise.all([D.all('counts'), D.all('items')]).then(function (r) {
+      var counts = {}; r[0].forEach(function (c) { if (S.user && c.userId === S.user.id) counts[c.id] = c; });
+      return r[1].filter(function (it) { return counts[it.countId]; }).map(function (it) { return { it: it, count: counts[it.countId] }; })
+        .sort(function (a, b) { return (a.it.createdAt || 0) - (b.it.createdAt || 0); });
+    });
+  }
+  function syncStatus(it) {
+    if (it.exportedAt) return 'file';
+    var s = it.sync && it.sync.status;
+    return s === 'PENDING' || s === 'APPROVED' || s === 'REJECTED' || s === 'error' ? s : 'new';
+  }
+  function syncBadge(it) {
+    var st = syncStatus(it);
+    if (st === 'APPROVED') return h('span', { cls: 'badge ok', text: 'اتضاف' });
+    if (st === 'PENDING') return h('span', { cls: 'badge acc', text: 'مستني المراجعة' });
+    if (st === 'REJECTED') return h('span', { cls: 'badge err', text: 'مرفوض' });
+    if (st === 'error') return h('span', { cls: 'badge err', text: 'فيه خطأ' });
+    if (st === 'file') return h('span', { cls: 'badge', text: 'في الملف' });
+    return h('span', { cls: 'badge', text: 'مش مرفوع' });
+  }
   function countItems(countId) { return D.byIndex('items', 'countId', countId).then(function (l) { return l.sort(function (a, b) { return (a.createdAt || 0) - (b.createdAt || 0); }); }); }
 
   function makeThumb(blob) {
@@ -187,29 +245,25 @@
   /* ===================== أول تشغيل ===================== */
 
   SCREENS.setup = function () {
-    var pw1 = input('', { type: 'password', ac: 'new-password' }), pw2 = input('', { type: 'password', ac: 'new-password' });
-    var dc = input('', { mode: 'numeric', max: 2, ph: '01', dir: 'ltr' }), msg = h('div');
-    var go1 = btn('حفظ وبدء الإعداد', function () {
+    var url = input(S.apiUrl || CONFIG_URL, { dir: 'ltr', ph: 'https://script.google.com/macros/s/…/exec', mode: 'url' });
+    var dc = input(S.deviceCode, { mode: 'numeric', max: 2, ph: '01', dir: 'ltr' }), msg = h('div');
+    var go1 = btn('حفظ', function () {
       clear(msg);
-      var e = [], code = C.digits(dc.value);
-      if (pw1.value.length < 6) e.push('كلمة سر المدير 6 حروف أو أرقام على الأقل');
-      if (pw1.value !== pw2.value) e.push('كلمتين السر مش زي بعض');
+      var e = [], code = C.digits(dc.value), u = C.str(url.value);
+      if (!SY.isUrl(u)) e.push('رابط السيستم لازم يكون رابط النشر من Apps Script وآخره /exec');
       if (!C.validDeviceCode(code)) e.push('كود الجهاز رقمين بالظبط (مثال: 01)');
       if (e.length) return msg.appendChild(alertBox('err', '', e));
       go1.disabled = true;
-      var salt = newSalt();
-      hashPw(pw1.value, salt).then(function (hash) {
-        return Promise.all([D.kvSet('admin', { salt: salt, hash: hash }), D.kvSet('deviceCode', code), D.kvSet('setupAt', Date.now())]);
-      }).then(function () { S.deviceCode = code; S.admin = true; D.persist(); toast('تم حفظ الإعداد'); root('admin'); })
+      Promise.all([D.kvSet('deviceCode', code), u === CONFIG_URL ? D.kvDel('apiUrl') : D.kvSet('apiUrl', u), D.kvSet('setupAt', Date.now())])
+        .then(function () { S.deviceCode = code; S.apiUrl = u; D.persist(); toast('تم حفظ الإعداد'); root('login'); })
         .catch(function (err) { go1.disabled = false; msg.appendChild(alertBox('err', errMsg(err))); });
     }, 'block');
-    $app.appendChild(bar('أداة الجرد', 'أول تشغيل على الجهاز ده', { back: false }));
+    $app.appendChild(bar('أداة الجرد', S.deviceCode ? 'رابط السيستم وكود الجهاز' : 'أول تشغيل على الجهاز ده', { back: !!S.deviceCode }));
     $app.appendChild(page([
       h('div', { cls: 'card' }, [h('h2', { text: 'إعداد الجهاز' }),
-        h('p', { cls: 'muted', text: 'الخطوة دي بتتعمل مرة واحدة. بعدها هتضيف المستخدمين والمخازن والتصنيفات والموردين من الإعدادات.' }),
-        field('كلمة سر المدير', pw1, { req: true, hint: 'دي اللي بتفتح الإعدادات. احفظها في مكان أمين.' }),
-        field('تأكيد كلمة السر', pw2, { req: true }),
-        field('كود الجهاز', dc, { req: true, hint: 'رقمين، مختلفين لكل موبايل بيجرد (01، 02، 03…). الكود ده جزء من الباركود اللي الأداة بتعمله. لو الموبايل ده اتمسحت بيانات الأداة عليه قبل كده، اختار كود جديد ماتستخدمش قبل كده.' }),
+        h('p', { cls: 'muted', text: 'الخطوة دي بتتعمل مرة واحدة على كل موبايل. بعدها كل موظف يدخل باسم المستخدم وكلمة السر بتوعه في السيستم.' }),
+        field('رابط السيستم', url, { req: true, hint: CONFIG_URL ? 'متكتب من إعداد الأداة. سيبه زي ما هو إلا لو المدير قالك رابط تاني.' : 'رابط النشر بتاع السيستم (آخره /exec). خده من المدير.' }),
+        field('كود الجهاز', dc, { req: true, hint: 'رقمين، مختلفين لكل موبايل (01، 02، 03…). بيستخدم في باركود الملف الاحتياطي بس. لو الموبايل ده اتمسحت بيانات الأداة عليه قبل كده، اختار كود ماتستخدمش قبل كده.' }),
         msg, h('div', { style: 'margin-top:14px' }, go1)])
     ]));
   };
@@ -217,33 +271,37 @@
   /* ===================== الدخول ===================== */
 
   SCREENS.login = function () {
-    return users().then(function (list) {
-      list = list.filter(function (u) { return u.active !== false && u.hash; });
-      var sel = select(list.map(function (u) { return u.name; }), '', null, '— اختار اسمك —');
+    return D.kvGet('lastUser', '').then(function (last) {
+      var un = input(last, { ac: 'username', dir: 'ltr', enter: 'next' });
       var pw = input('', { type: 'password', ac: 'current-password', enter: 'go' }), msg = h('div');
       var doLogin = function () {
         clear(msg);
-        var u = list.filter(function (x) { return x.name === sel.value; })[0];
-        if (!u) return msg.appendChild(alertBox('err', 'اختار اسمك من القايمة'));
+        var u = C.str(un.value);
+        if (!u) return msg.appendChild(alertBox('err', 'اكتب اسم المستخدم'));
         if (!pw.value) return msg.appendChild(alertBox('err', 'اكتب كلمة السر'));
         loginBtn.disabled = true;
-        checkPw(pw.value, u.salt, u.hash).then(function (ok) {
-          loginBtn.disabled = false;
-          if (!ok) { pw.value = ''; return msg.appendChild(alertBox('err', 'كلمة السر غلط')); }
-          S.user = { id: u.id, name: u.name };
-          D.kvSet('session', { userId: u.id, at: Date.now() });
-          D.persist();
-          root('home');
+        SY.call(S.apiUrl, 'intakeLogin', '', { username: u, password: pw.value, device: 'جهاز ' + S.deviceCode }).then(function (r) {
+          if (!r.ok) {
+            loginBtn.disabled = false; pw.value = '';
+            return msg.appendChild(alertBox('err', r.net ? 'الدخول محتاج نت. اتصل بالنت وجرّب تاني. (بعد الدخول تقدر تشتغل من غير نت)' : r.error));
+          }
+          S.auth = { token: r.data.token, expires_at: r.data.expires_at, profile: r.data.profile, username: u, at: Date.now() };
+          S.user = { id: r.data.profile.user_id, name: r.data.profile.full_name };
+          return Promise.all([D.kvSet('auth', S.auth), D.kvSet('lastUser', u)]).then(function () { return refreshLists(); }).then(function (lr) {
+            D.persist();
+            if (lr && !lr.ok) toast('دخلت، بس القوائم ماتحملتش: ' + (lr.error || ''));
+            root('home');
+          });
         }).catch(function (e) { loginBtn.disabled = false; msg.appendChild(alertBox('err', errMsg(e))); });
       };
       pw.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
       var loginBtn = btn('دخول', doLogin, 'block');
       $app.appendChild(bar('أداة الجرد', 'تسجيل الدخول', { back: false, right: [h('button', { type: 'button', 'aria-label': 'المساعدة', onclick: function () { go('help'); } }, icon('help'))] }));
       $app.appendChild(page([
-        list.length ? null : alertBox('warn', 'مفيش مستخدمين لسه. افتح «إعدادات الأداة» وضيف المستخدمين وكلمات السر بتاعتهم.'),
-        h('div', { cls: 'card' }, [field('الاسم', sel), field('كلمة السر', pw), msg, h('div', { style: 'margin-top:14px' }, loginBtn)]),
+        h('div', { cls: 'card' }, [h('p', { cls: 'muted small', style: 'margin-top:0', text: 'ادخل باسم المستخدم وكلمة السر بتوعك في السيستم.' }),
+          field('اسم المستخدم', un), field('كلمة السر', pw), msg, h('div', { style: 'margin-top:14px' }, loginBtn)]),
         installCard(),
-        h('div', { cls: 'center' }, [h('button', { cls: 'linkbtn', type: 'button', text: 'إعدادات الأداة (المدير)', onclick: adminLogin })]),
+        h('div', { cls: 'center' }, [h('button', { cls: 'linkbtn', type: 'button', text: 'رابط السيستم وكود الجهاز', onclick: function () { go('setup'); } })]),
         h('p', { cls: 'center muted small', text: 'النسخة ' + APP_VERSION + ' · كود الجهاز ' + (S.deviceCode || '—') })
       ]));
     });
@@ -253,31 +311,17 @@
     return h('div', { cls: 'card row' }, [h('div', { cls: 'grow' }, [h('h3', { text: 'تثبيت الأداة على الموبايل' }), h('div', { cls: 'muted small', text: 'علشان تفتحها من الشاشة الرئيسية وتشتغل من غير نت.' })]),
       btn('تثبيت', function () { var ev = S.installEvt; S.installEvt = null; ev.prompt(); ev.userChoice.then(function () { render(); }); }, 'small ghost')]);
   }
-  function adminLogin() {
-    var pw = input('', { type: 'password', ac: 'current-password' }), msg = h('div');
-    var ok = false;
-    sheet('إعدادات الأداة', [field('كلمة سر المدير', pw), msg], [
-      { text: 'فتح الإعدادات', value: true, check: function () { return ok; } }, { text: 'رجوع', cls: 'ghost', value: false }]);
-    // الفحص async: بنعمله على Enter أو على زرار الفتح
-    var b = document.querySelector('.sheet .btns .btn');
-    var run = function () {
-      clear(msg);
-      D.kvGet('admin').then(function (a) { return a ? checkPw(pw.value, a.salt, a.hash) : false; }).then(function (good) {
-        if (!good) { msg.appendChild(alertBox('err', 'كلمة السر غلط')); return; }
-        ok = true; S.admin = true; b.click(); go('admin');
-      });
-    };
-    b.addEventListener('click', function () { if (!ok) run(); });
-    pw.addEventListener('keydown', function (e) { if (e.key === 'Enter') run(); });
-  }
-
   /* ===================== الرئيسية ===================== */
 
   SCREENS.home = function () {
-    return Promise.all([D.all('counts'), loadLists()]).then(function (r) {
+    return Promise.all([D.all('counts'), loadLists(), myItems()]).then(function (r) {
       var mine = r[0].filter(function (c) { return c.userId === S.user.id; }).sort(function (a, b) { return (b.startedAt || 0) - (a.startedAt || 0); });
       var open = mine.filter(function (c) { return c.status !== 'done'; }), done = mine.filter(function (c) { return c.status === 'done'; }).slice(0, 30);
-      var store = select(S.lists.stores, S.lists.stores.length === 1 ? S.lists.stores[0] : '', null, '— اختار المخزن —');
+      var st = { new: 0, error: 0, PENDING: 0, APPROVED: 0, REJECTED: 0 };
+      r[2].forEach(function (x) { var k = syncStatus(x.it); if (st[k] !== undefined) st[k]++; });
+      var toPush = st.new + st.error;
+      var def = S.lists.stores.length === 1 ? S.lists.stores[0] : (S.lists.stores.indexOf(S.lists.myStore) !== -1 ? S.lists.myStore : '');
+      var store = select(S.lists.stores, def, null, '— اختار المخزن —');
       var msg = h('div');
       var start = btn('بدء الجرد', function () {
         clear(msg);
@@ -288,15 +332,35 @@
       $app.appendChild(bar(S.user.name, 'أداة الجرد', { back: false, right: [
         h('button', { type: 'button', 'aria-label': 'المساعدة', onclick: function () { go('help'); } }, icon('help')),
         h('button', { type: 'button', 'aria-label': 'خروج', onclick: logout }, [icon('out'), h('span', { cls: 'small', text: 'خروج' })])] }));
+      var syncCard = (toPush || st.PENDING || st.APPROVED || st.REJECTED || S.push) ? h('div', { cls: 'card' }, [
+        h('h2', { text: 'الرفع للسيستم' }),
+        h('div', { cls: 'stats' }, [stat(toPush, 'مش مرفوع'), stat(st.PENDING, 'مستني المراجعة'), stat(st.APPROVED, 'اتضاف')]),
+        st.REJECTED ? alertBox('err', st.REJECTED + ' صنف اترفضوا. افتح «الأصناف المرفوعة» وشوف السبب.') : null,
+        st.error ? alertBox('warn', st.error + ' صنف فيهم خطأ من السيستم. افتح «الأصناف المرفوعة» وصلّحهم.') : null,
+        h('div', { cls: 'row wrap', style: 'margin-top:12px;gap:8px' }, [
+          toPush && canSubmit() ? btn(S.push ? 'جاري الرفع…' : 'رفع (' + toPush + ')', function () { go('queue', { start: true }); }, '', 'share') : null,
+          btn('الأصناف المرفوعة', function () { go('queue'); }, 'ghost')])]) : null;
       $app.appendChild(page([
+        !S.lists.at ? alertBox('warn', 'القوائم (المخازن والتصنيفات والموردين) لسه ماتحملتش من السيستم. اتصل بالنت ودوس «تحديث القوائم» تحت.') : null,
+        !canSubmit() && !isApprover() ? alertBox('warn', 'حسابك مالوش صلاحية رفع الأصناف. اطلبها من المدير.') : null,
+        syncCard,
+        isApprover() ? h('button', { cls: 'li card', type: 'button', onclick: function () { go('review'); } }, [h('div', { cls: 'thumb empty' }, icon('check')),
+          h('div', { cls: 'grow' }, [h('div', { cls: 't', text: 'مراجعة الأصناف المرفوعة' }), h('div', { cls: 's', text: 'اعتماد أو رفض الأصناف اللي الموظفين رفعوها' })])]) : null,
         h('div', { cls: 'card' }, [h('h2', { text: 'جردة جديدة' }),
-          S.lists.stores.length ? field('المخزن', store, { hint: 'كل الأصناف اللي هتسجلها هتتسجل على المخزن ده.' }) : alertBox('warn', 'مفيش مخازن في الأداة. اطلب من المدير يضيفها من الإعدادات.'),
+          S.lists.stores.length ? field('المخزن', store, { hint: 'كل الأصناف اللي هتسجلها هتتسجل على المخزن ده.' }) : alertBox('warn', 'مفيش مخازن. حدّث القوائم من السيستم.'),
           msg, S.lists.stores.length ? h('div', { style: 'margin-top:12px' }, start) : null]),
         open.length ? h('h3', { text: 'جردات مفتوحة' }) : null,
         open.length ? countList(open) : null,
-        done.length ? h('h3', { text: 'جردات منتهية' }) : null,
+        done.length ? h('h3', { text: 'جردات اتعملها ملف' }) : null,
         done.length ? countList(done) : null,
-        installCard()
+        installCard(),
+        h('div', { cls: 'center stack', style: 'gap:6px' }, [
+          h('div', { cls: 'muted small', text: S.lists.at ? 'القوائم من السيستم: آخر تحديث ' + fmtDate(S.lists.at) : 'القوائم ماتحملتش لسه' }),
+          h('button', { cls: 'linkbtn', type: 'button', text: 'تحديث القوائم من السيستم', onclick: function (e) {
+            var b = e.currentTarget; b.disabled = true; b.textContent = 'جاري التحديث…';
+            refreshLists().then(function (lr) { if (!lr) return; if (lr.ok) { toast('اتحدّثت القوائم'); render(); } else { b.disabled = false; b.textContent = 'تحديث القوائم من السيستم'; toast(lr.net ? 'مفيش نت' : lr.error); } });
+          } }),
+          isApprover() ? h('button', { cls: 'linkbtn', type: 'button', text: 'إعدادات الجهاز', onclick: function () { go('admin'); } }) : null])
       ]));
     });
   };
@@ -308,11 +372,24 @@
         h('div', { cls: 'thumb empty' }, icon('box')),
         h('div', { cls: 'grow' }, [h('div', { cls: 't', text: c.storeName }), info]),
         c.status === 'done' ? h('span', { cls: 'badge ok', text: 'اتصدّرت' }) : h('span', { cls: 'badge acc', text: 'مفتوحة' })]));
-      countItems(c.id).then(function (items) { info.textContent = fmtDate(c.startedAt) + ' · ' + items.length + ' صنف' + (c.userName && S.admin ? ' · ' + c.userName : ''); });
+      countItems(c.id).then(function (items) {
+        var up = items.filter(function (it) { var k = syncStatus(it); return k === 'PENDING' || k === 'APPROVED'; }).length;
+        info.textContent = fmtDate(c.startedAt) + ' · ' + items.length + ' صنف' + (up ? ' · ' + up + ' مرفوع' : '');
+      });
     });
     return box;
   }
-  function logout() { D.kvDel('session'); S.user = null; root('login'); }
+  function logout() {
+    myItems().then(function (l) {
+      var left = l.filter(function (x) { return SY.needsPush(x.it); }).length;
+      return confirmBox('خروج؟', left ? 'فيه ' + left + ' صنف لسه ماترفعوش. هيفضلوا على الموبايل ده ويظهروا لما تدخل تاني.' : 'هتحتاج نت علشان تدخل تاني.', 'خروج');
+    }).then(function (ok) {
+      if (!ok) return;
+      var tok = S.auth && S.auth.token;
+      if (tok) SY.call(S.apiUrl, 'intakeLogout', tok, {}).catch(function () {});
+      D.kvDel('auth'); S.auth = null; S.user = null; root('login');
+    });
+  }
 
   /* ===================== الجردة ===================== */
 
@@ -321,7 +398,7 @@
       var count = r[0], items = r[1], draft = r[2];
       if (!count) throw new Error('الجردة دي مش موجودة');
       var done = count.status === 'done';
-      var photos = 0, qty = 0;
+      var photos = 0, qty = 0, unsent = items.filter(function (it) { return SY.needsPush(it); }).length;
       items.forEach(function (it) {
         photos += (it.photoIds || []).length;
         if (C.hasVariants(it)) it.variants.forEach(function (v) { qty += C.num(v.qty) > 0 ? C.num(v.qty) : 0; });
@@ -342,9 +419,12 @@
           if (it.thumb) { var u = URL.createObjectURL(it.thumb); urls.push(u); th = h('img', { cls: 'thumb', src: u, alt: '' }); }
           else th = h('div', { cls: 'thumb empty' }, icon('image'));
           var q2 = C.hasVariants(it) ? it.variants.length + ' لون/مقاس' : 'الكمية ' + (fmtNum(it.qty) || '0');
-          box.appendChild(h('button', { cls: 'li', type: 'button', onclick: function () { if (done) return viewItem(it); openItem(count.id, it.id); } }, [th,
-            h('div', { cls: 'grow' }, [h('div', { cls: 't', text: it.name }), h('div', { cls: 's', text: q2 + ' · البيع ' + (fmtNum(it.retail) || '—') + ' · ' + (it.photoIds || []).length + ' صورة' })]),
-            errs.length ? h('span', { cls: 'badge err', text: 'ناقص' }) : null]));
+          var locked = done || syncStatus(it) === 'APPROVED';
+          var sub = q2 + ' · البيع ' + (fmtNum(it.retail) || '—') + ' · ' + (it.photoIds || []).length + ' صورة';
+          var why = it.sync && (it.sync.status === 'error' || it.sync.status === 'REJECTED') && it.sync.error ? it.sync.error : '';
+          box.appendChild(h('button', { cls: 'li', type: 'button', onclick: function () { if (locked) return viewItem(it); openItem(count.id, it.id); } }, [th,
+            h('div', { cls: 'grow' }, [h('div', { cls: 't', text: it.name }), h('div', { cls: 's', text: sub }), why ? h('div', { cls: 's', style: 'color:var(--danger)', text: why }) : null]),
+            errs.length && !locked ? h('span', { cls: 'badge err', text: 'ناقص' }) : syncBadge(it)]));
         });
         listBox.appendChild(box);
       };
@@ -355,7 +435,7 @@
       if (done) right.push(h('button', { type: 'button', 'aria-label': 'مسح الجردة', onclick: function () { delCount(count); } }, icon('trash')));
       $app.appendChild(bar(count.storeName, (done ? 'منتهية · ' : 'جردة مفتوحة · ') + fmtDate(count.startedAt), { right: right }));
       $app.appendChild(page([
-        h('div', { cls: 'stats' }, [stat(items.length, 'صنف'), stat(photos, 'صورة'), stat(fmtNum(qty) || '0', 'إجمالي الكمية')]),
+        h('div', { cls: 'stats' }, [stat(items.length, 'صنف'), stat(photos, 'صورة'), stat(fmtNum(qty) || '0', 'إجمالي الكمية'), stat(items.length - unsent, 'مرفوع / في ملف')]),
         done ? alertBox('ok', 'الجردة دي اتصدّرت يوم ' + fmtDate(count.finishedAt) + ' في الملف ' + (count.zipName || '') + '.') : null,
         !done && draft ? alertBox('warn', 'فيه صنف كنت بتسجله ولسه ما اتحفظش.') : null,
         !done && draft ? btn('كمّل الصنف اللي ما اتحفظش', function () { go('item', { countId: count.id, itemId: draft.itemId || '' }); }, 'block ghost') : null,
@@ -367,7 +447,8 @@
         act.appendChild(btn('فتح للتعديل', function () { reopen(count); }, 'ghost'));
       } else {
         act.appendChild(btn('إضافة صنف', function () { openItem(count.id, ''); }, '', 'camera'));
-        act.appendChild(btn('إنهاء الجرد', function () { go('finish', { id: count.id }); }, 'ghost', 'check'));
+        if (unsent && canSubmit()) act.appendChild(btn('رفع (' + unsent + ')', function () { go('queue', { start: true, countId: count.id }); }, 'ghost', 'share'));
+        act.appendChild(btn('ملف احتياطي', function () { go('finish', { id: count.id }); }, 'ghost', 'download'));
       }
       $app.appendChild(act);
     });
@@ -375,6 +456,7 @@
   function stat(v, l) { return h('div', { cls: 'stat' }, [h('b', { cls: 'num', text: String(v) }), h('span', { text: l })]); }
   /** فتح صنف. لو فيه صنف تاني لسه ما اتحفظش في نفس الجردة، نسأل الأول علشان صوره ماتضيعش. */
   function openItem(countId, itemId) {
+    if (S.push) return toast('استنى الرفع يخلص الأول');
     D.kvGet('draft:' + countId).then(function (draft) {
       if (!draft || (draft.itemId || '') === (itemId || '')) return go('item', { countId: countId, itemId: itemId });
       sheet('فيه صنف ما اتحفظش', h('p', { cls: 'muted', text: 'بدأت تسجل صنف' + (draft.f && draft.f.name ? ' «' + draft.f.name + '»' : '') + ' ولسه ما اتحفظش. تكمّله الأول ولا تمسحه؟' }), [
@@ -390,7 +472,7 @@
     });
   }
   function reopen(count) {
-    confirmBox('فتح الجردة للتعديل؟', 'لو كنت رفعت الملف على السيستم قبل كده، الأصناف اللي اترفعت هتتخطى لو رفعتها تاني (نفس الاسم)، لكن الصور هتتضاف تاني. ارفع بعد التعديل الأصناف الجديدة أو اللي ما اترفعتش بس.', 'فتح للتعديل').then(function (ok) {
+    confirmBox('فتح الجردة للتعديل؟', 'الأصناف اللي في الملف هتفضل محسوبة على الملف ومش هتترفع مباشرة. لو كنت رفعت الملف على السيستم، الأصناف اللي اترفعت هتتخطى لو رفعتها تاني (نفس الاسم)، لكن الصور هتتضاف تاني.', 'فتح للتعديل').then(function (ok) {
       if (!ok) return;
       count.status = 'open'; count.reopenedAt = Date.now();
       D.put('counts', count).then(function () { S.pkg = null; go('count', { id: count.id }, true); });
@@ -409,7 +491,9 @@
       h('dt', { text: 'سعر البيع' }), h('dd', { text: fmtNum(it.retail) || '—' }),
       h('dt', { text: 'سعر التكلفة' }), h('dd', { text: fmtNum(it.cost) || '—' }),
       h('dt', { text: 'الصور' }), h('dd', { text: String((it.photoIds || []).length) }),
-      h('dt', { text: 'الباركود' }), h('dd', { cls: 'ltr', text: rows.map(function (r) { return r.barcode; }).join('، ') })
+      h('dt', { text: 'الحالة' }), h('dd', {}, syncBadge(it)),
+      it.sync && it.sync.sku ? h('dt', { text: 'الكود في السيستم' }) : null, it.sync && it.sync.sku ? h('dd', { cls: 'ltr', text: it.sync.sku }) : null,
+      h('dt', { text: 'الباركود' }), h('dd', { cls: 'ltr', text: it.sync && it.sync.barcode ? it.sync.barcode + ' (من السيستم)' : rows.map(function (r) { return r.barcode; }).join('، ') + (it.exportedAt ? '' : ' (للملف الاحتياطي بس)') })
     ])], [{ text: 'رجوع', cls: 'ghost', value: null }]);
   }
 
@@ -432,6 +516,7 @@
       var count = r[0], item = r[1], draft = r[2], others = r[3].filter(function (x) { return x.id !== itemId; });
       if (!count || count.status === 'done') throw new Error('الجردة دي منتهية. افتحها للتعديل الأول');
       if (itemId && !item) throw new Error('الصنف ده مش موجود');
+      if (item && syncStatus(item) === 'APPROVED') throw new Error('الصنف ده اتضاف للسيستم خلاص. أي تعديل عليه يبقى من السيستم نفسه.');
       var F = { id: itemId || C.uuid(), isNew: !itemId, f: {}, variants: [], photos: [], removed: [], draftKey: C.uuid(), restored: false };
       if (item) {
         FIELDS.forEach(function (k) { F.f[k] = item[k] === undefined ? '' : item[k]; });
@@ -634,6 +719,7 @@
       var errs = C.validateItem(it, { categories: S.lists.categories, suppliers: S.lists.suppliers, photoSizes: F.photos.map(function (x) { return x.size; }) });
       var nk = C.nameKey(it.name), dup = others.filter(function (o) { return C.nameKey(o.name) === nk; })[0];
       if (nk && dup) errs.push('فيه صنف تاني بنفس الاسم في الجردة دي. لو ده لون أو مقاس منه، افتح الصنف التاني وضيفه في «ألوان أو مقاسات».');
+      if (nk && S.lists.names[nk]) errs.push('فيه صنف بنفس الاسم في السيستم. الأداة للأصناف الجديدة بس: غيّر الاسم لو ده صنف تاني.');
       if (pending) errs.push('استنى ثانية لحد ما الصور تتحفظ');
       if (errs.length) { errBox.appendChild(alertBox('err', 'مايتحفظش قبل ما تصلّح:', errs)); window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
       saving = true;
@@ -658,6 +744,9 @@
           if (!item) { rec.createdAt = Date.now(); rec.createdBy = S.user.name; }
           if (!rec.variants) rec.variants = [];
           if (rec.variants.length) rec.barcode = '';
+          // أي حفظ = الصنف محتاج يترفع تاني. الصور اللي اترفعت قبل كده مابتتبعتش تاني.
+          var old = (item && item.sync) || {};
+          rec.sync = { status: 'new', error: '', saved: (old.saved || []).filter(function (id) { return rec.photoIds.indexOf(id) !== -1; }), intakeId: old.intakeId || '', at: Date.now() };
           return D.saveItem(rec, F.photos.filter(function (x) { return x.isNew; }).map(function (x) { return x.id; }), F.removed);
         });
       }).then(function () {
@@ -680,7 +769,8 @@
       confirmBox(F.isNew ? 'تلغي الصنف ده؟' : 'تلغي التعديلات؟', F.isNew ? 'البيانات والصور اللي اتصورت للصنف ده هتتمسح.' : 'الصنف هيرجع زي ما كان قبل التعديل.', 'إلغاء ومسح', true).then(function (ok) { if (ok) discard(); });
     };
     var delItem = function () {
-      confirmBox('مسح الصنف؟', 'الصنف «' + (item.name || '') + '» وصوره هيتمسحوا من الجردة.', 'مسح الصنف', true).then(function (ok) {
+      var onServer = syncStatus(item) === 'PENDING';
+      confirmBox('مسح الصنف؟', 'الصنف «' + (item.name || '') + '» وصوره هيتمسحوا من الجردة.' + (onServer ? ' الصنف ده اترفع ومستني المراجعة: المسح من الموبايل مش بيشيله من السيستم، قول للمدير يرفضه.' : ''), 'مسح الصنف', true).then(function (ok) {
         if (!ok) return;
         F.photos.forEach(function (x) { if (x.isNew) D.del('photos', x.id); });
         clearTimeout(dTimer);
@@ -721,9 +811,11 @@
 
   /* ===================== إنهاء الجرد ===================== */
 
+  /** الملف الاحتياطي: الأصناف اللي ماترفعتش مباشرة بس (اللي اترفعت أو اترفضت مالهاش مكان في الملف). */
+  function inFile(it) { var k = syncStatus(it); return k === 'file' || k === 'new' || k === 'error'; }
   function loadPackageData(countId) {
     return Promise.all([D.get('counts', countId), countItems(countId)]).then(function (r) {
-      var count = r[0], items = r[1];
+      var count = r[0], all = r[1], items = all.filter(inFile);
       if (!count) throw new Error('الجردة دي مش موجودة');
       return Promise.all(items.map(function (it) { return D.photosOf(it.id); })).then(function (lists) {
         var photosByItem = {};
@@ -731,7 +823,7 @@
           var byId = {}; lists[i].forEach(function (p) { byId[p.id] = p; });
           photosByItem[it.id] = (it.photoIds || []).map(function (id) { return byId[id]; }).filter(Boolean);
         });
-        return { count: count, items: items, photos: photosByItem };
+        return { count: count, items: items, photos: photosByItem, skipped: all.length - items.length };
       });
     });
   }
@@ -752,9 +844,10 @@
       var nRows = items.reduce(function (s, it) { return s + C.rowsOf(it).length; }, 0);
       var nFolders = Math.max(1, C.photoFolders(items.map(function (it) { return P.photos[it.id]; })).length);
       var bytes = items.reduce(function (s, it) { return s + P.photos[it.id].reduce(function (a, x) { return a + x.size; }, 0); }, 0);
-      $app.appendChild(bar('إنهاء الجرد', count.storeName));
-      var body = [];
-      if (!items.length) body.push(alertBox('warn', 'مفيش أصناف في الجردة دي لسه.'));
+      $app.appendChild(bar('ملف احتياطي', count.storeName));
+      var body = [h('p', { cls: 'muted small', text: 'الملف ده للطوارئ بس (لو الربط المباشر مش شغال): ملف Excel والصور، بيترفعوا من «الاستيراد والتصدير» في السيستم. الأصناف اللي في الملف مش هتترفع مباشرة بعد كده.' })];
+      if (P.skipped) body.push(alertBox('info', P.skipped + ' صنف اترفعوا مباشرة (أو اترفضوا) ومش هيدخلوا الملف.'));
+      if (!items.length) body.push(alertBox('warn', 'مفيش أصناف محتاجة ملف.'));
       else if (problems.length) {
         body.push(alertBox('err', problems.length + ' صنف محتاجين تصليح قبل إنهاء الجرد. اضغط على الصنف وصلّحه.'));
         var box = h('div', { cls: 'list' });
@@ -775,7 +868,7 @@
       if (items.length && !problems.length) {
         var prog = h('div');
         $app.querySelector('main').appendChild(prog);
-        var b = btn('إنهاء الجرد وتجهيز الملف', function () {
+        var b = btn('قفل الجردة وتجهيز الملف', function () {
           b.disabled = true; clear(prog);
           var bar2 = h('i'), label = h('div', { cls: 'muted small', text: 'جاري تجهيز الملف…' });
           prog.appendChild(h('div', { cls: 'card' }, [label, h('div', { cls: 'progress' }, bar2)]));
@@ -873,160 +966,300 @@
     });
   };
 
+  /* ===================== الرفع للسيستم ===================== */
+
+  /** بيرفع الأصناف اللي لسه ماترفعتش (بتاعة جردة واحدة أو كلها). الرفع بيكمّل حتى لو المستخدم راح شاشة تانية. */
+  function startPush(countId) {
+    if (S.push) return Promise.resolve();
+    if (!tokenValid(S.auth)) { authLost('مدة الدخول خلصت. ادخل تاني علشان ترفع (الأصناف محفوظة على الجهاز).'); return Promise.resolve(); }
+    S.pushResult = null;
+    return myItems().then(function (list) {
+      var bad = 0, queue = [];
+      var cand = list.filter(function (x) { return SY.needsPush(x.it) && (!countId || x.it.countId === countId); });
+      return Promise.all(cand.map(function (x) { return D.photoMeta(x.it.id); })).then(function (metas) {
+        cand.forEach(function (x, i) {
+          var it = x.it, sizes = {}, byId = {};
+          metas[i].forEach(function (m) { byId[m.id] = m; sizes[m.id] = m.size; });
+          var errs = C.validateItem(it, { categories: S.lists.categories, suppliers: S.lists.suppliers, photoSizes: (it.photoIds || []).map(function (id) { return byId[id] ? byId[id].size : 0; }) });
+          if ((it.photoIds || []).some(function (id) { return !byId[id]; })) errs.push('صورة ناقصة');
+          if (errs.length) { bad++; return; }
+          queue.push({ uuid: it.id, data: SY.itemData(it, x.count.storeName), photos: (it.photoIds || []).slice(), saved: ((it.sync && it.sync.saved) || []).slice(), bytes: sizes });
+        });
+        if (!queue.length) { S.pushResult = { msg: bad ? bad + ' صنف بياناتهم ناقصة. افتحهم وصلّحهم الأول.' : 'مفيش أصناف محتاجة رفع.', kind: bad ? 'err' : 'ok' }; render(); return; }
+        S.push = { done: 0, total: queue.length, sent: 0, failed: 0, cancel: false, startedAt: Date.now(), bad: bad };
+        render();
+        return SY.push({
+          url: S.apiUrl, token: S.auth.token, items: queue,
+          batchItems: S.lists.batch, gapMs: S.lists.gap,
+          loadPhoto: function (u, pid) { return D.get('photos', pid).then(function (ph) { return ph ? blobToDataUrl(ph.blob) : null; }); },
+          isCancelled: function () { return S.push && S.push.cancel; },
+          onProgress: function (p) { if (!S.push) return; S.push.done = p.done; S.push.sent = p.sent; S.push.failed = p.failed; drawPushProgress(); },
+          onResult: function (q, res) {
+            return D.get('items', q.uuid).then(function (it) {
+              if (!it) return;
+              var old = it.sync || {};
+              it.sync = { status: res.ok ? (res.status || 'PENDING') : 'error', error: res.ok ? '' : (res.error || 'تعذّر الرفع'), saved: q.saved.slice(),
+                intakeId: res.intake_id || old.intakeId || '', sku: res.sku || '', barcode: res.barcode || '', at: Date.now() };
+              if (res.row) it.sync.error += ' (صف ' + res.row + ')';
+              return D.put('items', it);
+            });
+          }
+        }).then(function (r) {
+          var sec = Math.round((Date.now() - S.push.startedAt) / 1000);
+          S.push = null;
+          var parts = [];
+          if (r.sent) parts.push('اترفع ' + r.sent + ' صنف' + (S.lists.review ? ' ومستنيين مراجعة المدير' : ''));
+          if (r.failed) parts.push(r.failed + ' صنف فيهم خطأ: افتحهم وصلّحهم وارفع تاني');
+          if (bad) parts.push(bad + ' صنف بياناتهم ناقصة ماترفعوش');
+          if (r.stopped === 'net') parts.push('النت قطع. دوس «رفع» تاني لما النت يرجع، والأداة هتكمّل من مكان ما وقفت.');
+          if (r.stopped === 'cancel') parts.push('وقفت الرفع. الباقي (' + (r.left || 0) + ' صنف) هيترفع لما تدوس «رفع» تاني.');
+          if (r.stopped === 'denied' || r.stopped === 'config') parts.push(r.error);
+          S.pushResult = { msg: parts.join('. ') + (sec > 5 ? ' (' + sec + ' ثانية)' : ''), kind: r.failed || r.stopped ? 'warn' : 'ok' };
+          if (r.stopped === 'auth') return authLost('الدخول اتلغى أو خلص. ادخل تاني وكمّل الرفع (الأصناف محفوظة).');
+          render();
+        });
+      });
+    }).catch(function (e) { S.push = null; S.pushResult = { msg: errMsg(e), kind: 'err' }; render(); });
+  }
+  function drawPushProgress() {
+    var box = document.getElementById('pushprog');
+    if (!box || !S.push) return;
+    var p = S.push;
+    box.querySelector('i').style.width = (p.total ? Math.round(p.done / p.total * 100) : 0) + '%';
+    box.querySelector('.lbl').textContent = 'جاري الرفع… ' + p.done + ' من ' + p.total + (p.failed ? ' (' + p.failed + ' فيهم خطأ)' : '');
+  }
+  function pushCard() {
+    if (!S.push) return null;
+    return h('div', { cls: 'card', id: 'pushprog' }, [h('div', { cls: 'lbl muted small', text: '' }), h('div', { cls: 'progress' }, h('i')),
+      h('p', { cls: 'muted small', text: 'سيب الأداة مفتوحة لحد ما الرفع يخلص. لو النت قطع، دوس «رفع» تاني بعدين والأداة هتكمّل.' }),
+      btn(S.push.cancel ? 'بيقف بعد الطلب الحالي…' : 'إيقاف الرفع', function (e) { if (S.push) { S.push.cancel = true; e.currentTarget.disabled = true; } }, 'block ghost small')]);
+  }
+  /** تحديث حالة الأصناف المرفوعة من السيستم (اتضافت؟ اترفضت؟). */
+  function refreshStatus() {
+    return myItems().then(function (list) {
+      var ask = list.filter(function (x) { var k = syncStatus(x.it); return k === 'PENDING' || k === 'REJECTED'; });
+      if (!ask.length) return { ok: true, changed: 0 };
+      return api('intakeMine', { uuids: ask.map(function (x) { return x.it.id; }) }).then(function (r) {
+        if (!r.ok) return r;
+        var by = {}; (r.data.items || []).forEach(function (x) { by[x.uuid] = x; });
+        var changed = 0;
+        return Promise.all(ask.map(function (x) {
+          var srv = by[x.it.id], it = x.it;
+          if (!srv || (srv.status === it.sync.status && (srv.reason || '') === (it.sync.error || ''))) return null;
+          if (srv.status !== 'PENDING' && srv.status !== 'APPROVED' && srv.status !== 'REJECTED') return null;
+          changed++;
+          it.sync.status = srv.status; it.sync.error = srv.status === 'REJECTED' ? srv.reason : '';
+          it.sync.sku = srv.sku || ''; it.sync.barcode = srv.barcode || ''; it.sync.at = Date.now();
+          return D.put('items', it);
+        })).then(function () { return { ok: true, changed: changed }; });
+      });
+    });
+  }
+
+  SCREENS.queue = function (p) {
+    if (p.start && !S.push) { p.start = false; startPush(p.countId); return; }
+    return myItems().then(function (list) {
+      var G = { new: [], PENDING: [], APPROVED: [], REJECTED: [] };
+      list.forEach(function (x) { var k = syncStatus(x.it); if (k === 'error') k = 'new'; if (G[k]) G[k].push(x); });
+      var toPush = G.new.length;
+      var row = function (x) {
+        var it = x.it, s = it.sync || {};
+        var sub = x.count.storeName + ' · ' + fmtDate(it.updatedAt || it.createdAt);
+        if (s.status === 'APPROVED' && s.sku) sub = 'الكود ' + s.sku + ' · ' + sub;
+        return h('button', { cls: 'li', type: 'button', onclick: function () { if (syncStatus(it) === 'APPROVED') return viewItem(it); openItem(it.countId, it.id); } }, [
+          h('div', { cls: 'grow' }, [h('div', { cls: 't', text: it.name }), h('div', { cls: 's', text: sub }),
+            s.error && (s.status === 'error' || s.status === 'REJECTED') ? h('div', { cls: 's', style: 'color:var(--danger)', text: (s.status === 'REJECTED' ? 'سبب الرفض: ' : '') + s.error }) : null]),
+          syncBadge(it)]);
+      };
+      var section = function (title, arr, hint) {
+        if (!arr.length) return null;
+        return h('div', { cls: 'stack' }, [h('h3', { text: title + ' (' + arr.length + ')' }), hint ? h('div', { cls: 'muted small', text: hint }) : null,
+          h('div', { cls: 'list' }, arr.slice().reverse().slice(0, 300).map(row))]);
+      };
+      var stBtn = btn('تحديث الحالة من السيستم', function () {
+        stBtn.disabled = true;
+        refreshStatus().then(function (r) {
+          if (!r) return;
+          if (!r.ok) { stBtn.disabled = false; return toast(r.net ? 'مفيش نت' : r.error); }
+          toast(r.changed ? 'اتحدّث ' + r.changed + ' صنف' : 'مفيش جديد'); render();
+        });
+      }, 'block ghost');
+      $app.appendChild(bar('الرفع للسيستم', S.lists.review ? 'الأصناف بتستنى مراجعة المدير' : 'الأصناف بتتضاف على طول'));
+      $app.appendChild(page([
+        S.pushResult ? alertBox(S.pushResult.kind, S.pushResult.msg) : null,
+        pushCard(),
+        !list.length ? h('div', { cls: 'card empty-state', text: 'مفيش أصناف لسه.' }) : null,
+        section('لسه ماترفعتش', G.new, toPush ? 'دوس «رفع» لما يكون فيه نت. الرفع مش بيحصل لوحده.' : ''),
+        section('مرفوضة', G.REJECTED, 'افتح الصنف، صلّح اللي المدير قاله، واحفظ، وبعدين ارفع تاني.'),
+        section('مستنية المراجعة', G.PENDING, 'تقدر لسه تعدّلها: التعديل بيتبعت لما ترفع تاني.'),
+        section('اتضافت للسيستم', G.APPROVED),
+        (G.PENDING.length || G.REJECTED.length) && !S.push ? stBtn : null
+      ]));
+      drawPushProgress();
+      if (toPush && canSubmit() && !S.push) $app.appendChild(h('div', { cls: 'actions' }, [btn('رفع (' + toPush + ')', function () { startPush(); }, '', 'share')]));
+    });
+  };
+
+  /* ===================== المراجعة (المدير) ===================== */
+
+  var REVIEW_TABS = [['PENDING', 'مستنية'], ['REJECTED', 'مرفوضة'], ['APPROVED', 'اتضافت']];
+  SCREENS.review = function (p) {
+    if (!isApprover()) return home();
+    var status = p.status || 'PENDING', offset = p.offset || 0, LIMIT = 100;
+    $app.appendChild(bar('مراجعة الأصناف', 'الأصناف اللي اترفعت من أداة الجرد'));
+    var body = h('main', { cls: 'page stack' }, h('div', { cls: 'muted', text: 'جاري التحميل من السيستم…' }));
+    $app.appendChild(body);
+    if (S.approving) { clear(body); body.appendChild(approveCard()); return; }
+    return api('intakeReviewList', { status: status, limit: LIMIT, offset: offset }).then(function (r) {
+      clear(body);
+      if (!r.ok) { if (!r.auth) body.appendChild(alertBox('err', r.net ? 'المراجعة محتاجة نت.' : r.error)); return; }
+      var d = r.data, sel = {};
+      var tabs = h('div', { cls: 'seg', role: 'tablist' }, REVIEW_TABS.map(function (t) {
+        return h('button', { type: 'button', cls: t[0] === status ? 'on' : '', text: t[1] + ' (' + (d.counts[t[0]] || 0) + ')', onclick: function () { go('review', { status: t[0] }, true); } });
+      }));
+      body.appendChild(tabs);
+      if (S.reviewResult) { body.appendChild(alertBox(S.reviewResult.kind, S.reviewResult.msg, S.reviewResult.list)); S.reviewResult = null; }
+      if (!d.rows.length) { body.appendChild(h('div', { cls: 'card empty-state', text: 'مفيش أصناف هنا.' })); return; }
+      var pend = status === 'PENDING';
+      var selCount = h('span', { cls: 'muted small' });
+      var updSel = function () { var n = Object.keys(sel).length; selCount.textContent = n ? 'متحدد ' + n : ''; apBtn.disabled = rjBtn.disabled = !n; };
+      var list = h('div', { cls: 'list' });
+      d.rows.forEach(function (x) {
+        var f = x.fields || {};
+        var sub = [x.store, 'بيع ' + (f['سعر القطاعي'] || '—'), 'تكلفة ' + (f['سعر التكلفة'] || '—'), 'كمية ' + fmtNum(x.qty), x.by].filter(Boolean).join(' · ');
+        var cb = pend ? h('input', { type: 'checkbox', 'aria-label': 'اختيار ' + x.name }) : null;
+        if (cb) cb.addEventListener('change', function () { if (cb.checked) sel[x.intake_id] = 1; else delete sel[x.intake_id]; updSel(); });
+        var img = x.photos && x.photos[0] ? h('img', { cls: 'thumb', src: x.photos[0], alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : h('div', { cls: 'thumb empty' }, icon('image'));
+        if (img.tagName === 'IMG') img.addEventListener('error', function () { img.style.visibility = 'hidden'; });
+        list.appendChild(h('div', { cls: 'li' }, [cb, img,
+          h('button', { cls: 'grow linkrow', type: 'button', style: 'text-align:start;background:none;border:0;padding:0;color:inherit;font:inherit', onclick: function () { reviewItem(x, status); } }, [
+            h('div', { cls: 't', text: x.name + (x.variants ? ' (' + x.variants + ' لون/مقاس)' : '') }), h('div', { cls: 's', text: sub }),
+            x.reason ? h('div', { cls: 's', style: 'color:' + (status === 'REJECTED' ? 'var(--danger)' : 'inherit'), text: x.reason }) : null,
+            x.sku ? h('div', { cls: 's ltr', text: x.sku + (x.barcode ? ' · ' + x.barcode : '') }) : null])]));
+      });
+      if (pend) {
+        body.appendChild(h('div', { cls: 'row', style: 'justify-content:space-between' }, [
+          h('button', { cls: 'linkbtn', type: 'button', text: 'اختيار الكل في الصفحة', onclick: function () {
+            [].forEach.call(list.querySelectorAll('input[type=checkbox]'), function (c) { c.checked = true; });
+            d.rows.forEach(function (x) { sel[x.intake_id] = 1; }); updSel(); } }), selCount]));
+      }
+      body.appendChild(list);
+      if (d.total > LIMIT) body.appendChild(h('div', { cls: 'row', style: 'justify-content:space-between' }, [
+        offset > 0 ? btn('السابق', function () { go('review', { status: status, offset: Math.max(0, offset - LIMIT) }, true); }, 'ghost small') : h('span'),
+        h('span', { cls: 'muted small', text: (offset + 1) + '–' + Math.min(offset + LIMIT, d.total) + ' من ' + d.total }),
+        offset + LIMIT < d.total ? btn('التالي', function () { go('review', { status: status, offset: offset + LIMIT }, true); }, 'ghost small') : h('span')]));
+      var apBtn = btn('اعتماد المتحدد', function () { approveIds(Object.keys(sel), d.rows); }, '', 'check');
+      var rjBtn = btn('رفض المتحدد', function () { rejectIds(Object.keys(sel)); }, 'ghost');
+      if (pend) { $app.appendChild(h('div', { cls: 'actions' }, [apBtn, rjBtn])); updSel(); }
+    });
+  };
+  function reviewItem(x, status) {
+    var f = x.fields || {}, dl = [];
+    Object.keys(f).forEach(function (k) { dl.push(h('dt', { text: k }), h('dd', { text: String(f[k]) })); });
+    dl.push(h('dt', { text: 'اللي رفعه' }), h('dd', { text: x.by + (x.device ? ' · ' + x.device : '') }), h('dt', { text: 'اترفع' }), h('dd', { text: fmtDate(x.created_at) }));
+    if (x.variants) dl.push(h('dt', { text: 'ألوان/مقاسات' }), h('dd', { text: x.variants + ' (إجمالي الكمية ' + fmtNum(x.qty) + ')' }));
+    var pics = h('div', { cls: 'thumbs' }, (x.photos || []).map(function (u) { var im = h('img', { src: u, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', style: 'width:96px;height:96px;object-fit:cover;border-radius:10px' }); im.addEventListener('error', function () { im.remove(); }); return im; }));
+    var acts = status === 'PENDING' ? [{ text: 'اعتماد', value: 'ok' }, { text: 'رفض', value: 'no', cls: 'ghost' }, { text: 'رجوع', value: null, cls: 'ghost' }] : [{ text: 'رجوع', value: null, cls: 'ghost' }];
+    sheet(x.name, [pics, h('dl', { cls: 'kv' }, dl), x.reason ? alertBox(status === 'REJECTED' ? 'err' : 'info', x.reason) : null], acts).then(function (a) {
+      if (a === 'ok') approveIds([x.intake_id], [x]);
+      if (a === 'no') rejectIds([x.intake_id]);
+    });
+  }
+  function approveCard() {
+    var A = S.approving;
+    return h('div', { cls: 'card', id: 'approveprog' }, [h('h2', { text: 'جاري الاعتماد' }),
+      h('div', { cls: 'lbl muted small', text: A.done + ' من ' + A.total }), h('div', { cls: 'progress' }, h('i', { style: 'width:' + Math.round(A.done / A.total * 100) + '%' })),
+      h('p', { cls: 'muted small', text: 'سيب الشاشة دي مفتوحة. جوجل بيسمح بعدد معيّن من العمليات في الدقيقة، فالسيستم بيمشي على مهله (حوالي ' + Math.max(1, Math.ceil(A.total * 3.75 / 60)) + ' دقيقة للكل).' }),
+      btn(A.cancel ? 'بيقف بعد الدفعة الحالية…' : 'إيقاف', function (e) { A.cancel = true; e.currentTarget.disabled = true; }, 'block ghost small')]);
+  }
+  function approveIds(ids, rows) {
+    if (!ids.length || S.approving) return;
+    var mins = Math.max(1, Math.ceil(ids.length * 3.75 / 60));
+    confirmBox('اعتماد ' + ids.length + ' صنف؟', 'السيستم هيعمل لكل صنف كود وباركود، ويضيفه برصيده الافتتاحي وصوره وكود المورد. ده بياخد حوالي ' + mins + ' دقيقة' + (ids.length > 40 ? '، والأحسن تعمله بعيد عن وقت الزحمة في الكاشير' : '') + '.', 'اعتماد').then(function (ok) {
+      if (!ok) return;
+      S.approving = { done: 0, total: ids.length, cancel: false };
+      render();
+      SY.approve({ url: S.apiUrl, token: S.auth.token, ids: ids, chunk: 60,
+        isCancelled: function () { return S.approving && S.approving.cancel; },
+        onProgress: function (p) {
+          if (!S.approving) return; S.approving.done = p.done;
+          var c = document.getElementById('approveprog');
+          if (c) { c.querySelector('.lbl').textContent = p.done + ' من ' + p.total; c.querySelector('i').style.width = Math.round(p.done / p.total * 100) + '%'; }
+        }
+      }).then(function (r) {
+        S.approving = null;
+        var list = r.failed.map(function (f) { return (f.item_name || f.intake_id) + ': ' + f.error; });
+        var msg = 'اتعتمد ' + r.approved.length + ' صنف.';
+        if (r.failed.length) msg += ' ' + r.failed.length + ' صنف ماتعتمدوش:';
+        if (r.stopped === 'net') msg += ' النت قطع: الباقي (' + (r.left || 0) + ') لسه مستني.';
+        if (r.stopped === 'cancel') msg += ' وقفت: الباقي (' + (r.left || 0) + ') لسه مستني.';
+        if (r.stopped === 'error' || r.stopped === 'denied') msg += ' ' + r.error;
+        S.reviewResult = { kind: r.failed.length || r.stopped ? 'warn' : 'ok', msg: msg, list: list };
+        if (r.stopped === 'auth') return authLost(r.error);
+        render();
+      });
+    });
+  }
+  function rejectIds(ids) {
+    if (!ids.length) return;
+    var t = h('textarea', { rows: 3, maxlength: 300, placeholder: 'مثال: السعر غلط، الصورة مش واضحة' });
+    sheet('رفض ' + ids.length + ' صنف', [field('السبب (الموظف هيشوفه)', t)], [
+      { text: 'رفض', value: true, cls: 'danger', check: function () { if (!C.str(t.value)) { toast('اكتب السبب'); return false; } return true; } }, { text: 'رجوع', cls: 'ghost', value: false }]).then(function (ok) {
+      if (!ok) return;
+      api('intakeReject', { ids: ids, reason: C.str(t.value) }).then(function (r) {
+        if (!r.ok) { if (!r.auth) toast(r.net ? 'مفيش نت' : r.error); return; }
+        S.reviewResult = { kind: 'ok', msg: 'اترفض ' + r.data.rejected + ' صنف. الموظف هيشوف السبب لما يحدّث الحالة.' };
+        render();
+      });
+    });
+  }
+
   /* ===================== المساعدة ===================== */
 
   SCREENS.help = function () {
     $app.appendChild(bar('طريقة الشغل', 'المساعدة'));
     $app.appendChild(page([
       h('div', { cls: 'card' }, [h('h2', { text: 'الجرد على الموبايل' }), h('ol', { cls: 'steps' }, [
-        h('li', { text: 'ادخل باسمك وكلمة السر، واختار المخزن اللي هتجرده.' }),
+        h('li', { text: 'ادخل باسم المستخدم وكلمة السر بتوعك في السيستم (أول دخول محتاج نت، وبعدها الأداة بتشتغل من غير نت لحد ' + ((S.auth && S.auth.expires_at) ? 'يوم ' + fmtDate(S.auth.expires_at) : 'المدة اللي المدير محددها') + ').' }),
+        h('li', { text: 'اختار المخزن واضغط «بدء الجرد».' }),
         h('li', { text: 'اضغط «إضافة صنف». الكاميرا بتفتح لوحدها: كل ضغطة على الزرار الأبيض بتحفظ صورة.' }),
         h('li', { text: 'اكتب الاسم وسعر البيع والتكلفة والكمية وكود الصنف عند المورد، واختار التصنيف. باقي البيانات في «بيانات إضافية».' }),
-        h('li', { text: '«حفظ وصنف جديد» بيحفظ ويفتح صنف جديد على طول، والتصنيف والمورد بيفضلوا زي ما هما.' }),
-        h('li', { text: 'الباركود بتعمله الأداة لوحدها لكل صنف ولكل لون أو مقاس. مش محتاج تعمل حاجة.' }),
-        h('li', { text: 'لما تخلص اضغط «إنهاء الجرد». الأداة بتفحص البيانات، وبعدين بتعمل ملف واحد مضغوط فيه ملف Excel والصور، وتقدر تشاركه أو تنزّله.' })])]),
-      h('div', { cls: 'card' }, [h('h2', { text: 'الرفع على السيستم' }), h('ol', { cls: 'steps' }, [
-        h('li', { text: 'في السيستم اتأكد الأول إن التصنيفات والموردين والمخازن والوحدات موجودين بنفس الأسماء اللي في الأداة.' }),
-        h('li', { text: 'فك ملف الجردة على الكمبيوتر.' }),
-        h('li', { text: 'من «الاستيراد والتصدير» ← مربع «الأصناف بكل بياناتها والرصيد الافتتاحي»: ارفع ملف الأصناف، شوف الفحص، صحّح أي خطأ، وبعدين «حفظ».' }),
-        h('li', { text: 'بعد ما الأصناف تتحفظ: في مربع «رفع صور الأصناف بالجملة» اختار كل الصور اللي في فولدر صور_1 وارفعها. لو فيه صور_2 ارفعه لوحده بعده.' })])]),
+        h('li', { text: '«حفظ وصنف جديد» بيحفظ ويفتح صنف جديد على طول، والتصنيف والمورد بيفضلوا زي ما هما.' })])]),
+      h('div', { cls: 'card' }, [h('h2', { text: 'الرفع للسيستم' }), h('ol', { cls: 'steps' }, [
+        h('li', { text: 'لما يبقى فيه نت، دوس «رفع». الأداة مش بترفع لوحدها.' }),
+        h('li', { text: 'الأصناف بتترفع مجموعات ورا بعض على مهلها، علشان جوجل بيسمح بعدد معيّن من العمليات في الدقيقة. لو النت قطع، دوس «رفع» تاني والأداة هتكمّل من مكان ما وقفت، ومن غير ما تكرر حاجة.' }),
+        h('li', { text: 'لو السيستم لقى غلط في صنف، الصنف بيظهر في «لسه ماترفعتش» ومعاه السبب. افتحه وصلّحه وارفع تاني.' }),
+        h('li', { text: 'الكود والباركود بيعملهم السيستم لما المدير يعتمد الصنف، وبتشوفهم من «الأصناف المرفوعة» ← «تحديث الحالة».' })])]),
       h('div', { cls: 'card' }, [h('h2', { text: 'حاجات مهمة' }), h('ul', { cls: 'steps' }, [
-        h('li', { text: 'الأداة للأصناف الجديدة: الصنف اللي اسمه موجود في السيستم بيتخطى، ورصيده مش بيتسجل.' }),
-        h('li', { text: 'ماترفعش نفس الصور مرتين، السيستم بيضيفها تاني للصنف.' }),
-        h('li', { text: 'أقصى 12 صورة للصنف كله (السيستم بيربط الصور بالصنف، مش باللون أو المقاس).' }),
-        h('li', { text: 'البيانات محفوظة على الموبايل ده بس. ماتمسحش بيانات المتصفح أو الأداة قبل ما ترفع الجردة.' }),
-        h('li', { text: 'الأداة بتشتغل من غير نت بعد أول فتح. النت محتاجه بس علشان تبعت الملف.' })])]),
+        h('li', { text: 'الأداة للأصناف الجديدة: الصنف اللي اسمه موجود في السيستم مش بيترفع.' }),
+        h('li', { text: 'أقصى 12 صورة للصنف كله.' }),
+        h('li', { text: 'الأصناف محفوظة على الموبايل ده لحد ما تترفع. ماتمسحش بيانات المتصفح أو الأداة قبل الرفع.' }),
+        h('li', { text: '«ملف احتياطي» جوه الجردة بيعمل ملف Excel والصور للأصناف اللي ماترفعتش، لو الربط المباشر وقف لأي سبب.' })])]),
       h('div', { cls: 'card' }, [h('h2', { text: 'التثبيت على الموبايل' }), h('ul', { cls: 'steps' }, [
         h('li', { text: 'أندرويد (Chrome): من القايمة (⋮) اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».' }),
-        h('li', { text: 'آيفون (Safari): زرار المشاركة ← «إضافة إلى الشاشة الرئيسية». على الآيفون الصور بتتحفظ JPG لأن Safari مابيعملش WebP، والسيستم بيقبلها عادي.' })])]),
+        h('li', { text: 'آيفون (Safari): زرار المشاركة ← «إضافة إلى الشاشة الرئيسية». على الآيفون الصور بتتحفظ JPG، والسيستم بيقبلها عادي.' })])]),
       h('p', { cls: 'center muted small', text: 'النسخة ' + APP_VERSION })
     ]));
   };
 
-  /* ===================== الإعدادات (المدير) ===================== */
+  /* ===================== إعدادات الجهاز (اللي عنده صلاحية المراجعة) ===================== */
 
-  function needAdmin() { if (!S.admin) { root(S.user ? 'home' : 'login'); return false; } return true; }
+  function needAdmin() { if (!isApprover()) { home(); return false; } return true; }
   SCREENS.admin = function () {
     if (!needAdmin()) return;
-    return Promise.all([users(), loadLists(), D.all('counts')]).then(function (r) {
-      var nUsers = r[0].filter(function (u) { return u.active !== false && u.hash; }).length;
-      var row = function (title, sub, fn, warn) {
-        return h('button', { cls: 'li', type: 'button', onclick: fn }, [h('div', { cls: 'grow' }, [h('div', { cls: 't', text: title }), h('div', { cls: 's', text: sub })]), warn ? h('span', { cls: 'badge err', text: warn }) : null]);
+    return D.all('counts').then(function (counts) {
+      var row = function (title, sub, fn) {
+        return h('button', { cls: 'li', type: 'button', onclick: fn }, [h('div', { cls: 'grow' }, [h('div', { cls: 't', text: title }), h('div', { cls: 's', text: sub })])]);
       };
-      $app.appendChild(bar('إعدادات الأداة', 'المدير', { onBack: function () { S.admin = false; home(); } }));
+      $app.appendChild(bar('إعدادات الجهاز', S.user.name));
       $app.appendChild(page([
-        (!nUsers || !S.lists.stores.length || !S.lists.categories.length) ? alertBox('info', 'علشان الموظفين يبدأوا: ضيف المستخدمين، والمخازن، والتصنيفات (والموردين لو هتسجّل كود المورد). الأسماء لازم تكون زي السيستم بالحرف.') : null,
         h('div', { cls: 'list' }, [
-          row('المستخدمين', nUsers + ' مستخدم نشط', function () { go('adminUsers'); }, nUsers ? null : 'فاضي'),
-          row('المخازن', S.lists.stores.length + ' مخزن', function () { go('adminList', { type: 'stores' }); }, S.lists.stores.length ? null : 'فاضي'),
-          row('التصنيفات', S.lists.categories.length + ' تصنيف', function () { go('adminList', { type: 'categories' }); }, S.lists.categories.length ? null : 'فاضي'),
-          row('الموردين', S.lists.suppliers.length + ' مورد', function () { go('adminList', { type: 'suppliers' }); }),
-          row('الجردات على الجهاز', r[2].length + ' جردة', function () { go('adminCounts'); }),
-          row('الجهاز والباركود', 'كود الجهاز ' + S.deviceCode, function () { go('adminDevice'); }),
-          row('كلمة سر المدير', 'تغيير كلمة السر', changeAdminPw)
+          row('رابط السيستم وكود الجهاز', S.apiUrl ? S.apiUrl.replace(/^https:\/\//, '').slice(0, 48) + '…' : 'مش متحدد', function () { go('setup'); }),
+          row('الجردات على الجهاز', counts.length + ' جردة (كل المستخدمين)', function () { go('adminCounts'); }),
+          row('الجهاز والباركود', 'كود الجهاز ' + S.deviceCode + ' · للملف الاحتياطي', function () { go('adminDevice'); })
         ]),
-        btn('خروج من الإعدادات', function () { S.admin = false; home(); }, 'block ghost', 'out')
+        h('p', { cls: 'muted small', text: 'المستخدمين وكلمات السر والصلاحيات بقت من السيستم نفسه. المخازن والتصنيفات والموردين بتيجي من السيستم بـ «تحديث القوائم».' })
       ]));
-    });
-  };
-
-  SCREENS.adminUsers = function () {
-    if (!needAdmin()) return;
-    return users().then(function (list) {
-      var name = input('', { max: 60 }), pw = input('', { type: 'password', ac: 'new-password' }), msg = h('div');
-      var add = btn('إضافة المستخدم', function () {
-        clear(msg);
-        var n = C.str(name.value).replace(/\s+/g, ' ');
-        if (!n) return msg.appendChild(alertBox('err', 'اكتب الاسم'));
-        if (list.some(function (u) { return C.nameKey(u.name) === C.nameKey(n); })) return msg.appendChild(alertBox('err', 'الاسم ده موجود'));
-        if (pw.value.length < 4) return msg.appendChild(alertBox('err', 'كلمة السر 4 حروف أو أرقام على الأقل'));
-        var salt = newSalt();
-        hashPw(pw.value, salt).then(function (hash) { return D.put('users', { id: C.uuid(), name: n, salt: salt, hash: hash, active: true, createdAt: Date.now() }); })
-          .then(function () { toast('اتضاف ' + n); go('adminUsers', {}, true); }).catch(function (e) { msg.appendChild(alertBox('err', errMsg(e))); });
-      }, 'block', 'plus');
-      var box = h('div', { cls: 'list' });
-      list.forEach(function (u) {
-        box.appendChild(h('button', { cls: 'li', type: 'button', onclick: function () { userMenu(u); } }, [h('div', { cls: 'grow' }, [h('div', { cls: 't', text: u.name }), h('div', { cls: 's', text: u.active === false ? 'موقوف' : 'نشط' })])]));
-      });
-      $app.appendChild(bar('المستخدمين', 'إعدادات الأداة'));
-      $app.appendChild(page([
-        list.length ? box : h('div', { cls: 'card empty-state', text: 'مفيش مستخدمين لسه.' }),
-        h('div', { cls: 'card' }, [h('h2', { text: 'مستخدم جديد' }), field('الاسم', name, { req: true }), field('كلمة السر', pw, { req: true, hint: 'قولها للموظف. تقدر تغيّرها بعدين.' }), msg, h('div', { style: 'margin-top:12px' }, add)]),
-        h('p', { cls: 'muted small', text: 'كلمات السر محفوظة مشفّرة على الموبايل ده بس. الغرض منها إن كل جردة تتسجل باسم اللي عملها.' })
-      ]));
-    });
-  };
-  function userMenu(u) {
-    sheet(u.name, null, [
-      { text: 'تغيير كلمة السر', value: 'pw' },
-      { text: u.active === false ? 'تفعيل المستخدم' : 'إيقاف المستخدم', value: 'toggle', cls: 'ghost' },
-      { text: 'حذف المستخدم', value: 'del', cls: 'danger' },
-      { text: 'رجوع', value: null, cls: 'ghost' }]).then(function (a) {
-      if (a === 'toggle') { u.active = u.active === false; D.put('users', u).then(function () { go('adminUsers', {}, true); }); }
-      if (a === 'del') confirmBox('حذف ' + u.name + '؟', 'جرداته اللي على الجهاز هتفضل موجودة باسمه.', 'حذف', true).then(function (ok) { if (ok) D.del('users', u.id).then(function () { go('adminUsers', {}, true); }); });
-      if (a === 'pw') {
-        var pw = input('', { type: 'password', ac: 'new-password' });
-        sheet('كلمة سر جديدة لـ ' + u.name, field('كلمة السر', pw), [{ text: 'حفظ', value: true, check: function () { if (pw.value.length < 4) { toast('4 حروف أو أرقام على الأقل'); return false; } return true; } }, { text: 'رجوع', cls: 'ghost', value: false }]).then(function (ok) {
-          if (!ok) return;
-          u.salt = newSalt();
-          hashPw(pw.value, u.salt).then(function (hash) { u.hash = hash; return D.put('users', u); }).then(function () { toast('اتغيرت كلمة السر'); });
-        });
-      }
-    });
-  }
-
-  var LIST_INFO = {
-    stores: { t: 'المخازن', one: 'مخزن', cols: ['اسم المخزن', 'المخزن', 'الاسم'], hint: 'من السيستم: «الاستيراد والتصدير» ← تصدير «المخازن والفروع».' },
-    categories: { t: 'التصنيفات', one: 'تصنيف', cols: ['اسم التصنيف', 'التصنيف', 'الاسم'], hint: 'من السيستم: «الاستيراد والتصدير» ← تصدير «التصنيفات».' },
-    suppliers: { t: 'الموردين', one: 'مورد', cols: ['اسم المورد', 'المورد', 'الاسم'], hint: 'من السيستم: «الاستيراد والتصدير» ← تصدير «الموردون».' }
-  };
-  function splitNames(text) {
-    var out = [], seen = {};
-    String(text || '').split(/\r?\n/).forEach(function (x) { var n = C.str(x).replace(/\s+/g, ' '); var k = C.nameKey(n); if (n && !seen[k]) { seen[k] = 1; out.push(n); } });
-    return out;
-  }
-  function namesFromSheet(rows, cols) {
-    while (rows.length && !rows[0].some(function (x) { return C.str(x); })) rows.shift();
-    if (!rows.length) return [];
-    var head = rows[0].map(function (x) { return C.str(x).replace(/[*\s:]/g, ''); });
-    var ci = -1;
-    cols.some(function (c) { var i = head.indexOf(c.replace(/\s/g, '')); if (i !== -1) { ci = i; return true; } return false; });
-    var active = head.indexOf('نشط'), start = 1;
-    if (ci === -1) { ci = 0; start = 0; } // ملف من غير عناوين: أول عمود
-    return rows.slice(start).filter(function (r) { return active === -1 || C.str(r[active]) !== 'لا'; }).map(function (r) { return C.str(r[ci]); }).filter(Boolean);
-  }
-  SCREENS.adminList = function (p) {
-    if (!needAdmin()) return;
-    var info = LIST_INFO[p.type];
-    return D.get('lists', p.type).then(function (rec) {
-      var names = (rec && rec.names) || [];
-      var ta = h('textarea', { rows: 12, style: 'min-height:240px' }); ta.value = names.join('\n');
-      var msg = h('div'), countLbl = h('span', { cls: 'muted small' });
-      var upd = function () { countLbl.textContent = splitNames(ta.value).length + ' ' + info.one; };
-      ta.addEventListener('input', upd); upd();
-      var fileIn = h('input', { type: 'file', accept: '.xlsx,.csv', style: 'display:none' });
-      fileIn.addEventListener('change', function () {
-        var f = fileIn.files && fileIn.files[0]; fileIn.value = ''; if (!f) return;
-        clear(msg);
-        X.readFile(f).then(function (rows) {
-          var got = namesFromSheet(rows, info.cols);
-          if (!got.length) throw new Error('مالقيتش أسماء في الملف');
-          var cur = splitNames(ta.value), keys = {}; cur.forEach(function (n) { keys[C.nameKey(n)] = 1; });
-          var add = got.filter(function (n) { if (keys[C.nameKey(n)]) return false; keys[C.nameKey(n)] = 1; return true; });
-          ta.value = cur.concat(add).join('\n'); upd();
-          msg.appendChild(alertBox('ok', 'اتضاف ' + add.length + ' اسم من الملف. راجع القايمة واضغط «حفظ القايمة».'));
-        }).catch(function (e) { msg.appendChild(alertBox('err', errMsg(e))); });
-      });
-      $app.appendChild(bar(info.t, 'إعدادات الأداة'));
-      $app.appendChild(page([
-        h('div', { cls: 'card' }, [
-          h('p', { cls: 'muted small', style: 'margin-top:0', text: 'اسم في كل سطر، مكتوب زي السيستم بالحرف. أسهل طريقة: صدّر الجدول من السيستم واستورده هنا. ' + info.hint }),
-          ta, h('div', { cls: 'row', style: 'justify-content:space-between;margin-top:6px' }, [countLbl, h('button', { cls: 'linkbtn', type: 'button', text: 'استيراد من ملف Excel', onclick: function () { fileIn.click(); } })]), fileIn, msg])
-      ]));
-      $app.appendChild(h('div', { cls: 'actions' }, [btn('حفظ القايمة', function () {
-        var list = splitNames(ta.value);
-        D.put('lists', { type: p.type, names: list, at: Date.now() }).then(loadLists).then(function () { toast('اتحفظت ' + info.t + ' (' + list.length + ')'); back(); });
-      }, '', 'check')]));
     });
   };
 
@@ -1099,19 +1332,6 @@
       D.raiseCounter(v).then(function () { toast('اتحدّث العداد'); go('adminDevice', {}, true); }).catch(function (e) { toast(errMsg(e)); });
     });
   }
-  function changeAdminPw() {
-    var o = input('', { type: 'password', ac: 'current-password' }), a = input('', { type: 'password', ac: 'new-password' }), b = input('', { type: 'password', ac: 'new-password' });
-    sheet('كلمة سر المدير', [field('كلمة السر الحالية', o), field('الجديدة', a), field('تأكيد الجديدة', b)], [{ text: 'حفظ', value: true }, { text: 'رجوع', cls: 'ghost', value: false }]).then(function (ok) {
-      if (!ok) return;
-      if (a.value.length < 6) return toast('6 حروف أو أرقام على الأقل');
-      if (a.value !== b.value) return toast('الجديدة والتأكيد مش زي بعض');
-      D.kvGet('admin').then(function (ad) { return checkPw(o.value, ad.salt, ad.hash); }).then(function (good) {
-        if (!good) return toast('كلمة السر الحالية غلط');
-        var salt = newSalt();
-        return hashPw(a.value, salt).then(function (hash) { return D.kvSet('admin', { salt: salt, hash: hash }); }).then(function () { toast('اتغيرت كلمة سر المدير'); });
-      });
-    });
-  }
 
   /* ===================== التشغيل ===================== */
 
@@ -1132,18 +1352,16 @@
     if (!window.indexedDB) { $app.innerHTML = ''; $app.appendChild(h('div', { cls: 'boot', text: 'المتصفح ده مايدعمش التخزين على الجهاز. استخدم Chrome أو Safari حديث.' })); return; }
     registerSW();
     D.open().then(function () {
-      return Promise.all([D.kvGet('admin'), D.kvGet('deviceCode', ''), D.kvGet('session'), loadLists(), D.all('kv')]);
+      return Promise.all([D.kvGet('deviceCode', ''), D.kvGet('apiUrl', ''), D.kvGet('auth'), loadLists(), D.all('kv')]);
     }).then(function (r) {
-      S.deviceCode = r[1] || '';
+      S.deviceCode = r[0] || '';
+      S.apiUrl = C.str(r[1]) || CONFIG_URL;
       var drafts = r[4].filter(function (x) { return /^draft:/.test(x.k) && x.v && x.v.draftKey; }).map(function (x) { return x.v.draftKey; });
       D.cleanupDrafts(drafts).catch(function () {});
-      if (!r[0] || !S.deviceCode) return root('setup');
-      var sess = r[2];
-      if (sess && Date.now() - sess.at < SESSION_HOURS * 3600e3) {
-        return D.get('users', sess.userId).then(function (u) {
-          if (u && u.active !== false && u.hash) { S.user = { id: u.id, name: u.name }; root('home'); } else root('login');
-        });
-      }
+      if (!S.deviceCode || !SY.isUrl(S.apiUrl)) return root('setup');
+      var a = r[2];
+      if (tokenValid(a)) { S.auth = a; S.user = { id: a.profile.user_id, name: a.profile.full_name }; return root('home'); }
+      if (a) D.kvDel('auth');
       root('login');
     }).catch(function (e) { clear($app); $app.appendChild(h('div', { cls: 'page' }, alertBox('err', errMsg(e)))); });
   }

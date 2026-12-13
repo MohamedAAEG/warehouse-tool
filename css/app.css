@@ -178,3 +178,8 @@ details.more > .body { padding: 0 14px 14px; }
 .progress > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
 .update { background: var(--accent); color: #fff; padding: 10px 14px; display: flex; align-items: center; gap: 10px; font-size: 14.5px; }
 .update button { background: #fff; color: var(--accent); border: 0; border-radius: 8px; padding: 6px 12px; font-weight: 600; cursor: pointer; }
+
+/* v2: الرفع والمراجعة */
+.li input[type=checkbox] { width: 22px; height: 22px; flex: none; accent-color: var(--ink); }
+.seg button { padding: 0 6px; font-size: 14px; }
+.card .lbl { margin-bottom: 8px; }
